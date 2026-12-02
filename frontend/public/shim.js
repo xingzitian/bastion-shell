@@ -87,6 +87,15 @@
     return fetch(API_BASE + '/api/secret?key=' + encodeURIComponent(key), { method: 'DELETE' }).catch(function () {});
   }
 
+  // ---- 验本人（Windows Hello / 本地 PIN）----
+  function verifyUser(reason, pin, newPin) {
+    return fetch(API_BASE + '/api/verify-user', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: reason || '', pin: pin || '', newPin: newPin || '' })
+    }).then(function (r) { return r.json(); }).catch(function () { return { ok: false, reason: '后端没起来' }; });
+  }
+
   // ---- 凭据清单（和扩展共用的 credentials.json 元数据）----
   function getCredentials() {
     return fetch(API_BASE + '/api/credentials')
@@ -567,6 +576,7 @@
     readClipboard: readClipboard,
     writeClipboard: writeClipboard,
     getCredentials: getCredentials,
+    verifyUser: verifyUser,
     getPassword: getPassword,
     setPassword: setPassword,
     deletePassword: deletePassword,

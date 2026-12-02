@@ -1928,3 +1928,5 @@ body {
   border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
   border-radius: 4px;
 }
+
+.cred-verify { margin: 8px 0 10px; padding: 8px 10px; border: 1px solid var(--border, rgba(255,255,255,.12)); border-radius: 6px; }

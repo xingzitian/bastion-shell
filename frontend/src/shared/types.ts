@@ -377,6 +377,12 @@ export interface BastionApi {
   writeClipboard(text: string): void
   /** AI 访问页：令牌 / 权限 / 绑定 */
   /** 凭据弹窗：档案 × 凭据 × 孤儿（只含元数据，不含密码） */
+  /** 查看/改凭据前的本人验证：系统认证优先；needPin=true 时带 pin 再调一次 */
+  verifyUser(
+    reason?: string,
+    pin?: string,
+    newPin?: string
+  ): Promise<{ ok: boolean; kind?: string; reason?: string; needPin?: boolean; needSetup?: boolean }>
   getCredentials(): Promise<CredentialsView>
   /** 桌面 DPAPI 里的密码（查看/替换用；key = 档案名） */
   getPassword(key: string): Promise<string>

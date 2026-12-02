@@ -17,12 +17,13 @@ import (
 )
 
 // 测试用的隔离目录：档案/清单走共享目录，DPAPI 走 UserConfigDir（Linux 下是 XDG_CONFIG_HOME）
-func isolate(t *testing.T) {
+func isolate(t *testing.T) string {
 	t.Helper()
 	shared := t.TempDir()
 	t.Setenv("BASTIONSHELL_SHARED_DIR", shared)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("BASTIONSHELL_LEGACY_PROFILES", filepath.Join(t.TempDir(), "none.json"))
+	return shared
 }
 
 func newTestProfileStore(t *testing.T) *profileStore {

@@ -41,6 +41,7 @@ func serveBackend(port int) error {
 	profiles := newProfileStore()
 	registerProfileRoutes(mux, profiles)          // 档案读写（core 侧也读同一份 jsonc）
 	registerCredentialRoutes(mux, profiles)       // 凭据弹窗的数据（档案 × 凭据 × 孤儿）
+	registerVerifyRoutes(mux)                     // 查看/改凭据前的本人验证（Windows Hello / 本地 PIN）
 	registerForwardRoutes(mux, newForwardStore()) // 转发规则的持久化列表
 	registerQuickCommandRoutes(mux)               // 快捷命令
 	registerSecretRoutes(mux, newSecretStore())   // DPAPI 存密码

@@ -60,6 +60,53 @@ export function CredentialDialog({ onClose }: { onClose: () => void }) {
   const [revealing, setRevealing] = useState<{ name: string; value: string } | null>(null)
   /** 二次确认：要删的对象（档案名或孤儿键） */
   const [confirmDel, setConfirmDel] = useState('')
+  /** 需要输入本地 PIN 时（系统认证不可用） */
+  const [pinAsk, setPinAsk] = useState<{ what: string; pin: string; confirm?: string; err: string; setup?: boolean; after: () => void } | null>(null)
+
+  /**
+   * 动手之前先验本人：系统认证（Windows Hello / Touch ID）优先；
+   * 不可用时后端会回 needPin，这时弹行内 PIN 输入。
+   */
+  const ensureVerified = async (what: string, after: () => void): Promise<void> => {
+    setErr('')
+    try {
+      const r = await window.bastion.verifyUser(what)
+      if (r.ok) {
+        after()
+        return
+      }
+      if (r.needPin) {
+        setPinAsk({ what, pin: '', err: '', after })
+        return
+      }
+      if (r.needSetup) {
+        setPinAsk({ what, pin: '', confirm: '', err: '', setup: true, after })
+        return
+      }
+      setErr(r.reason || '验证没有通过')
+    } catch (e) {
+      setErr('验证失败：' + (e instanceof Error ? e.message : String(e)))
+    }
+  }
+
+  const submitPin = async (): Promise<void> => {
+    if (!pinAsk) return
+    if (pinAsk.setup && pinAsk.pin !== (pinAsk.confirm ?? '')) {
+      setPinAsk({ ...pinAsk, err: '两次 PIN 不一致' })
+      return
+    }
+    const r = pinAsk.setup
+      ? await window.bastion.verifyUser(pinAsk.what, '', pinAsk.pin)
+      : await window.bastion.verifyUser(pinAsk.what, pinAsk.pin)
+    if (r.ok) {
+      const after = pinAsk.after
+      setPinAsk(null)
+      after()
+      await load()
+    } else {
+      setPinAsk({ ...pinAsk, err: r.reason || 'PIN 不对' })
+    }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -132,6 +179,44 @@ export function CredentialDialog({ onClose }: { onClose: () => void }) {
           </button>
         </div>
         {view ? <div className="ai-note">{view.note}</div> : null}
+        {pinAsk ? (
+          <div className="cred-verify">
+            <div className="muted">
+              {pinAsk.setup
+                ? `${pinAsk.what} 需要先验证本人。这台机器没有可用的系统认证，先设一个本地 PIN（≥4 位，只存哈希）：`
+                : `${pinAsk.what} 需要先验证本人，请输入本地 PIN：`}
+            </div>
+            <div className="cred-edit">
+              <input
+                type="password"
+                autoFocus
+                placeholder="本地 PIN"
+                value={pinAsk.pin}
+                onChange={(e) => setPinAsk({ ...pinAsk, pin: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void submitPin()
+                  if (e.key === 'Escape') setPinAsk(null)
+                }}
+              />
+              {pinAsk.setup ? (
+                <input
+                  type="password"
+                  placeholder="再输一次"
+                  value={pinAsk.confirm ?? ''}
+                  onChange={(e) => setPinAsk({ ...pinAsk, confirm: e.target.value })}
+                />
+              ) : null}
+              <button className="btn" onClick={() => void submitPin()}>
+                {pinAsk.setup ? '保存并验证' : '验证'}
+              </button>
+              <button className="btn" onClick={() => setPinAsk(null)}>
+                取消
+              </button>
+            </div>
+            {pinAsk.err ? <div className="deploy-error">{pinAsk.err}</div> : null}
+            <div className="muted">还没设过 PIN？到 VS Code 扩展里打开「凭据管理」点一次「查看」，它会先让你设一个（只存哈希）。</div>
+          </div>
+        ) : null}
         {msg ? <div className="muted">{msg}</div> : null}
         {err ? <div className="deploy-error">{err}</div> : null}
 
@@ -189,18 +274,18 @@ export function CredentialDialog({ onClose }: { onClose: () => void }) {
                     <td>{slotText(r.password)}</td>
                     <td>{slotText(r.passphrase)}</td>
                     <td className="cred-ops">
-                      <button className="btn" onClick={() => setEditing({ name: r.name, value: '' })}>
+                      <button className="btn" onClick={() => void ensureVerified(`修改「${r.name}」的凭据`, () => setEditing({ name: r.name, value: '' }))}>
                         {r.password.has ? '替换密码' : '设置密码'}
                       </button>
                       {r.password.has ? (
-                        <button className="btn" onClick={() => void reveal(r.name)}>
+                        <button className="btn" onClick={() => void ensureVerified(`查看「${r.name}」的密码`, () => void reveal(r.name))}>
                           查看
                         </button>
                       ) : null}
                       {r.password.has && r.password.owners.includes('desktop') ? (
                         confirmDel === r.name ? (
                           <>
-                            <button className="btn danger" onClick={() => void doDelete(r.name)}>
+                            <button className="btn danger" onClick={() => void ensureVerified(`删除「${r.name}」的密码`, () => void doDelete(r.name))}>
                               确认删除
                             </button>
                             <button className="btn" onClick={() => setConfirmDel('')}>
@@ -252,7 +337,7 @@ export function CredentialDialog({ onClose }: { onClose: () => void }) {
                       {o.owners.includes('desktop') ? (
                         confirmDel === o.key ? (
                           <>
-                            <button className="btn danger" onClick={() => void doDelete(o.key)}>
+                            <button className="btn danger" onClick={() => void ensureVerified(`清理孤儿「${o.key}」`, () => void doDelete(o.key))}>
                               确认删除
                             </button>
                             <button className="btn" onClick={() => setConfirmDel('')}>

@@ -104,7 +104,14 @@ func saveCredIndexLocked(entries []credIndexEntry) {
 	if err := os.WriteFile(tmp, append(raw, '\n'), 0o644); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, path)
+	// Windows 上 rename 偶尔会被杀毒/索引服务占住：重试几次，最后退成直接覆盖写
+	for i := 0; i < 5; i++ {
+		if err := os.Rename(tmp, path); err == nil {
+			return
+		}
+	}
+	_ = os.WriteFile(path, append(raw, '\n'), 0o644)
+	_ = os.Remove(tmp)
 }
 
 // recordCredIndex 记一条（同键同种类同属主 → 只刷新时间）
