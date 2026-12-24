@@ -20,9 +20,18 @@ interface Props {
   preset?: ConnectionProfile
   onCancel: () => void
   onConnect: (profile: ConnectionProfile, opts: ConnectDialogResult) => void
+  /** 仅保存档案（不连接）——档案编辑/新建时由 App 传；保存成功由 App 负责刷新列表/关闭弹窗 */
+  onSaveProfile?: (profile: ConnectionProfile) => void | Promise<boolean | void>
 }
 
-export function ConnectDialog({ preset, onCancel, onConnect }: Props) {
+/**
+ * 连接 / 编辑档案对话框：
+ *  - 新建连接：填主机/账号/认证方式；勾选「保存为连接档案」时连接前会写入共享 profiles.jsonc；
+ *  - 编辑已有档案（点侧栏档案进来）：改完可「仅保存档案」不连接，或直接连接（连接前按勾选保存）；
+ *  - 0.4.23+：支持档案级「本地 SSH 代理」（socks5/http/direct/空=跟随全局）；
+ *    key 认证允许私钥路径留空 = 走系统 SSH agent（1Password / OpenSSH / Pageant），填 .pub 也走 agent。
+ */
+export function ConnectDialog({ preset, onCancel, onConnect, onSaveProfile }: Props) {
   const [name, setName] = useState(preset?.name ?? '')
   const [host, setHost] = useState(preset?.host ?? '')
   const [port, setPort] = useState(preset ? String(preset.port) : '22')
@@ -32,30 +41,75 @@ export function ConnectDialog({ preset, onCancel, onConnect }: Props) {
   const [savePassword, setSavePassword] = useState(true)
   const [privateKeyPath, setPrivateKeyPath] = useState(preset?.privateKeyPath ?? '')
   const [passphrase, setPassphrase] = useState('')
-  const [savePassphrase, setSavePassphrase] = useState(true)
+  const [proxy, setProxy] = useState(preset?.proxy ?? '')
   const [save, setSave] = useState(true)
   const [autoReconnect, setAutoReconnect] = useState(true)
+  const [saving, setSaving] = useState(false)
   const [err, setErr] = useState<string | null>(null)
 
   const pickKey = async (): Promise<void> => {
-    const p = await window.bastion.pickPrivateKey()
-    if (p) setPrivateKeyPath(p)
+    try {
+      const p = await window.bastion.pickPrivateKey()
+      // 桌面 shim 的 pickPrivateKey 返回的是私钥文本（浏览器拿不到绝对路径）或路径；有值就回填
+      if (p) setPrivateKeyPath(p)
+    } catch (e) {
+      setErr(`选择私钥失败：${e instanceof Error ? e.message : String(e)}`)
+    }
   }
 
-  const submit = () => {
+  const validate = (): string | null => {
     const h = host.trim()
     const u = username.trim()
     const p = Number(port)
-    if (!h || !u) {
-      setErr('请填写主机地址和用户名')
+    if (!h || !u) return '请填写主机地址和用户名'
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return '端口无效（1-65535）'
+    // key 认证允许私钥路径留空（走系统 SSH agent）；不再强制要求私钥文件
+    return null
+  }
+
+  /** 档案对象：proxy 始终显式带上（清空时是空串；保存接口按「带 proxy 键就写回」处理） */
+  const buildProfile = (): ConnectionProfile => {
+    const h = host.trim()
+    const u = username.trim()
+    const p = Number(port)
+    const keyPath = privateKeyPath.trim()
+    const prof: ConnectionProfile = {
+      id: preset?.id ?? crypto.randomUUID(),
+      name: name.trim() || `${u}@${h}`,
+      host: h,
+      port: p,
+      username: u,
+      authMethod,
+      proxy: proxy.trim(),
+      // 保留原有连接模式（direct/bastion）；新档案不带 mode，由 Go 侧按默认（bastion）处理
+      ...(preset?.mode ? { mode: preset.mode } : {})
+    }
+    if (authMethod === 'key' && keyPath) prof.privateKeyPath = keyPath
+    return prof
+  }
+
+  const saveOnly = async (): Promise<void> => {
+    if (!onSaveProfile) return
+    const v = validate()
+    if (v) {
+      setErr(v)
       return
     }
-    if (!Number.isInteger(p) || p < 1 || p > 65535) {
-      setErr('端口无效（1-65535）')
-      return
+    setErr(null)
+    setSaving(true)
+    try {
+      await onSaveProfile(buildProfile())
+    } catch (e) {
+      setErr(`保存档案失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
     }
-    if (authMethod === 'key' && !privateKeyPath.trim()) {
-      setErr('请选择私钥文件')
+  }
+
+  const submit = () => {
+    const v = validate()
+    if (v) {
+      setErr(v)
       return
     }
     const typedPassword = authMethod === 'password' ? password || undefined : undefined
@@ -67,29 +121,19 @@ export function ConnectDialog({ preset, onCancel, onConnect }: Props) {
       useStoredPassword: authMethod === 'password' && savePassword && !typedPassword,
       savePassword: authMethod === 'password' ? (savePassword ? (typedPassword ? true : undefined) : false) : undefined,
       authMethod,
+      // key：留空传空串（= 走系统 SSH agent；shim 会回退 profile.privateKeyPath）
       privateKeyPath: authMethod === 'key' ? privateKeyPath.trim() : undefined,
       passphrase: typedPassphrase,
-      useStoredPassphrase: authMethod === 'key' && savePassphrase && !typedPassphrase,
-      savePassphrase: authMethod === 'key' ? (savePassphrase ? (typedPassphrase ? true : undefined) : false) : undefined
+      useStoredPassphrase: false,
+      savePassphrase: undefined
     }
-    onConnect(
-      {
-        id: preset?.id ?? crypto.randomUUID(),
-        name: name.trim() || `${u}@${h}`,
-        host: h,
-        port: p,
-        username: u,
-        authMethod,
-        ...(authMethod === 'key' && privateKeyPath.trim() ? { privateKeyPath: privateKeyPath.trim() } : {})
-      },
-      opts
-    )
+    onConnect(buildProfile(), opts)
   }
 
   return (
     <div className="modal-backdrop" onClick={onCancel}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h2>{preset ? '连接堡垒机' : '新建连接'}</h2>
+        <h2>{preset ? '连接 / 编辑档案' : '新建连接'}</h2>
 
         <form
           onSubmit={(e) => {
@@ -121,7 +165,7 @@ export function ConnectDialog({ preset, onCancel, onConnect }: Props) {
               认证方式
               <select value={authMethod} onChange={(e) => setAuthMethod(e.target.value as 'password' | 'key')}>
                 <option value="password">密码（堡垒机 + MFA）</option>
-                <option value="key">私钥（OpenSSH PEM）</option>
+                <option value="key">私钥 / 系统 SSH agent</option>
               </select>
             </label>
 
@@ -154,49 +198,53 @@ export function ConnectDialog({ preset, onCancel, onConnect }: Props) {
             ) : (
               <>
                 <label className="field">
-                  私钥文件
+                  私钥文件（可留空 = 系统 SSH agent）
                   <div className="row" style={{ gap: 8 }}>
                     <input
                       type="text"
                       value={privateKeyPath}
-                      placeholder="例如 C:\Users\you\.ssh\id_ed25519"
+                      placeholder="留空 = 走系统 SSH agent；或填私钥 / .pub 路径"
                       onChange={(e) => setPrivateKeyPath(e.target.value)}
-                      readOnly
                     />
                     <button type="button" className="btn" style={{ flex: '0 0 auto' }} onClick={() => void pickKey()}>
                       浏览
                     </button>
                   </div>
                 </label>
+                <div className="muted field-hint">
+                  留空 = 走系统 SSH agent（1Password / OpenSSH / Pageant）；填 <code>.pub</code> 路径也会走 agent。
+                  选了加密私钥时在下面填口令（口令不落盘，每次连接输入）。
+                </div>
                 <label className="field">
                   密钥口令（可选，无口令留空）
                   <input
                     type="password"
                     value={passphrase}
                     autoComplete="new-password"
-                    placeholder={
-                      preset?.hasStoredPassphrase
-                        ? '已保存口令（本机加密），留空将使用已存口令'
-                        : '私钥加密时填写；无口令留空'
-                    }
+                    placeholder="私钥加密时填写；无口令 / 走 agent 留空"
                     onChange={(e) => setPassphrase(e.target.value)}
                   />
                 </label>
-                <label className="checkbox-field">
-                  <input type="checkbox" checked={savePassphrase} onChange={(e) => setSavePassphrase(e.target.checked)} />
-                  💾 保存密钥口令到本机（Windows 加密存储）
-                </label>
-                {preset?.hasStoredPassphrase && !savePassphrase && (
-                  <div className="muted" style={{ fontSize: 12 }}>
-                    取消勾选并连接将清除本机已保存的密钥口令
-                  </div>
-                )}
               </>
             )}
 
+            <label className="field">
+              本地 SSH 代理（可选）
+              <input
+                type="text"
+                value={proxy}
+                placeholder="socks5://127.0.0.1:7890 或 http://127.0.0.1:7891"
+                onChange={(e) => setProxy(e.target.value)}
+              />
+            </label>
+            <div className="muted field-hint">
+              留空 = 跟随全局代理 / 直连；填 <code>direct</code> = 强制直连（忽略全局代理）；
+              <code>socks5://…</code> / <code>http://…</code> = 经该本地代理连接（连接、⚡ CLI 等所有命令都生效）。
+            </div>
+
             <label className="checkbox-field">
               <input type="checkbox" checked={save} onChange={(e) => setSave(e.target.checked)} />
-              保存为连接档案（主机/端口/用户名/认证方式）
+              保存为连接档案（主机/端口/用户名/认证方式/代理）
             </label>
             <label className="checkbox-field">
               <input type="checkbox" checked={autoReconnect} onChange={(e) => setAutoReconnect(e.target.checked)} />
@@ -208,6 +256,11 @@ export function ConnectDialog({ preset, onCancel, onConnect }: Props) {
             <button type="button" className="btn" onClick={onCancel}>
               取消
             </button>
+            {onSaveProfile && (
+              <button type="button" className="btn" disabled={saving} onClick={() => void saveOnly()}>
+                {saving ? '保存中…' : '💾 仅保存档案'}
+              </button>
+            )}
             <button type="submit" className="btn primary">
               连接
             </button>

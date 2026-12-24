@@ -10,10 +10,19 @@ export interface ConnectionProfile {
   hasStoredPassword?: boolean
   /** 认证方式：password=密码(+MFA)；key=私钥（OpenSSH PEM）。缺省=password */
   authMethod?: 'password' | 'key'
-  /** 私钥文件路径（authMethod='key' 时使用） */
+  /** 私钥文件路径（authMethod='key' 时使用）；留空 = 走系统 SSH agent；填 .pub 路径也走 agent */
   privateKeyPath?: string
   /** 是否已在本机加密保存密钥口令 */
   hasStoredPassphrase?: boolean
+  /** 连接模式：direct=直接 SSH；bastion=堡垒机（登录后过菜单选机）。缺省按 bastion 处理 */
+  mode?: 'direct' | 'bastion'
+  /**
+   * 本地 SSH 代理（0.4.23+，与扩展共享 profiles.jsonc 的 `proxy` 字段）：
+   *   ''        跟随全局 `--proxy` / 直连（默认）
+   *   'direct'  强制直连（忽略全局代理）
+   *   'socks5://127.0.0.1:7890' / 'http://127.0.0.1:7891'  经该代理连接
+   */
+  proxy?: string
 }
 
 export interface ConnectRequest {
@@ -331,8 +340,289 @@ export interface CredentialsView {
   note: string
 }
 
+// ────────────────────────────────────────────────────────────────
+// 0.9.8：部署任务 / 部署报告（CLI `/api/deploy/*`，由 shim 暴露给桌面 UI）
+// ────────────────────────────────────────────────────────────────
+
+/** 任务列表里的阶段摘要（引用阶段带 fromTask） */
+export interface DeployStageSummary {
+  no: number
+  name: string
+  profileId: string
+  fromTask?: string
+  /** 该阶段的目标机列表（T3 提供；直连档案时可能是空数组，用任务级 targets 兜底） */
+  hosts?: string[]
+}
+
+/** 运行中/已结束的统一进度信息（`/api/deploy/status` 的 running） */
+export interface DeployRunningInfo {
+  /** 本批运行的任务 id 列表（批量运行） */
+  ids?: string[]
+  /** 当前正在跑的任务 */
+  taskId?: string
+  taskName?: string
+  stageNo?: number
+  stageCount?: number
+  stageName?: string
+  currentHost?: string
+  done?: number
+  total?: number
+  ok?: number
+  failed?: number
+  skipped?: number
+  startedAt?: number | string
+  /** 已收到停止请求（跑完当前这台后停） */
+  stopping?: boolean
+}
+
+/** `finished`：最近一次运行结束后的汇总（`at` 可能是毫秒或 ISO 字符串，UI 兼容两种） */
+export interface DeployFinishedInfo {
+  at?: number | string
+  ids?: string[]
+  okCount?: number
+  total?: number
+  unit?: string
+  taskName?: string
+  stopped?: boolean
+  error?: string
+}
+
+/** 共享任务列表项（`/api/deploy/tasks`） */
+export interface DeployTaskSummary {
+  id: string
+  name: string
+  path?: string
+  /** 是否使用了 stages 多阶段写法 */
+  staged?: boolean
+  stages?: DeployStageSummary[]
+  profileIds?: string[]
+  /** 去重后的目标机列表（T3 实现）；旧约定是数量 number —— UI 两者都兼容 */
+  targets?: string[] | number
+  /** 目标机数量（T3 实现 `targetCount`；没有时按 targets 推导） */
+  targetCount?: number
+  errors?: string[]
+  warnings?: string[]
+  /** 运行中标记：boolean / running 对象 / null 均可能出现 */
+  running?: boolean | DeployRunningInfo | null
+}
+
+export interface DeployLastReportSummary {
+  name: string
+  okCount: number
+  total: number
+  unit?: string
+  at?: number | string
+  mdPath?: string
+}
+
+export interface DeployTaskListResult {
+  ok?: boolean
+  error?: string
+  tasks?: DeployTaskSummary[]
+  running?: DeployRunningInfo | null
+  lastReport?: DeployLastReportSummary | null
+}
+
+export interface DeployPlanStage {
+  no?: number
+  name?: string
+  profileId?: string
+  fromTask?: string
+  hosts?: string[]
+}
+
+/** 任务展开后的计划（`/api/deploy/task` 的 plan） */
+export interface DeployPlan {
+  staged?: boolean
+  stages?: DeployPlanStage[]
+  errors?: string[]
+  warnings?: string[]
+  /** T3 实现为 `{id,name}[]`；兼容字符串数组 */
+  referenced?: Array<{ id?: string; name?: string } | string>
+}
+
+export interface DeployTaskDetailResult {
+  ok: boolean
+  error?: string
+  id?: string
+  path?: string
+  text?: string
+  plan?: DeployPlan
+  errors?: string[]
+  warnings?: string[]
+}
+
+export interface DeploySaveResult {
+  ok: boolean
+  error?: string
+  id?: string
+  path?: string
+  plan?: DeployPlan
+  errors?: string[]
+  warnings?: string[]
+}
+
+export interface DeployTemplateResult {
+  ok: boolean
+  error?: string
+  text?: string
+}
+
+/** 高危命令命中（`needConfirm` 时返回，逐条展示阶段/命令/命中原因） */
+export interface DeployDangerousHit {
+  stage?: number | string
+  stageName?: string
+  /** 完整可读标签，如「阶段 1「名」· 前置命令」 */
+  label?: string
+  /** T3 实现为 `{id, why, matched}` 对象；兼容纯字符串 */
+  hits?: Array<string | { id?: string; why?: string; matched?: string }>
+  /** 已格式化的多行文本（可选） */
+  detail?: string
+}
+
+export interface DeployRunResult {
+  ok: boolean
+  started?: boolean
+  ids?: string[]
+  needConfirm?: boolean
+  dangerous?: DeployDangerousHit[]
+  errors?: string[]
+  error?: string
+}
+
+export interface DeployRerunResult extends DeployRunResult {}
+
+export interface DeployStatusResult {
+  ok?: boolean
+  error?: string
+  running?: DeployRunningInfo | null
+  finished?: DeployFinishedInfo | null
+}
+
+export interface DeployReportResult {
+  ok: boolean
+  error?: string
+  view?: {
+    name?: string
+    at?: number | string
+    okCount?: number
+    total?: number
+    taskName?: string
+    taskUri?: string
+    hosts?: unknown[]
+  }
+  html?: string
+  markdown?: string
+  mdPath?: string
+  jsonPath?: string
+  name?: string
+  okCount?: number
+  total?: number
+  unit?: string
+  at?: number | string
+  taskUri?: string
+}
+
+// ────────────────────────────────────────────────────────────────
+// 0.9.8：ssh-config 导入 / 传输历史 / 性能监控（CLI `misc` 路由）
+// ────────────────────────────────────────────────────────────────
+
+/** `GET /api/ssh-config/candidates` 的候选（扁平对象；见 T2 约定） */
+export interface SshConfigCandidate {
+  name: string
+  host: string
+  port?: number
+  username?: string
+  authMethod?: 'password' | 'key' | string
+  privateKeyPath?: string
+  aliases?: string[]
+  mode?: 'direct' | 'bastion' | string
+  /** 与当前档案同名（忽略大小写）→ 默认不勾、标「已存在」 */
+  existing?: boolean
+  /** 预览说明（如「私钥 /…」「没写 IdentityFile，用默认密钥…」） */
+  notes?: string[]
+}
+
+export interface SshConfigSkipped {
+  name?: string
+  alias?: string
+  /** proxy / wildcard / duplicate */
+  reason?: string
+  /** 给人看的原因（含 ProxyJump/ProxyCommand 摘要） */
+  detail?: string
+}
+
+export interface SshConfigCandidatesResult {
+  ok: boolean
+  error?: string
+  path?: string
+  candidates?: SshConfigCandidate[]
+  skipped?: SshConfigSkipped[]
+  existingNames?: string[]
+  warnings?: string[]
+  includedFiles?: string[]
+}
+
+/** 传输历史记录（沿用扩展 TransferRecord；CLI/桌面记录新增可选 `profile`） */
+export interface TransferRecord {
+  id?: string
+  direction: 'send' | 'receive'
+  name: string
+  bytesSent?: number
+  bytesTotal?: number
+  localPath?: string
+  remotePath?: string
+  retryPaths?: string[]
+  ok?: boolean | null
+  error?: string
+  startedAt?: number
+  endedAt?: number
+  speed?: number
+  method?: 'sftp' | 'rz' | 'sz' | string
+  note?: string
+  /** 档案名（CLI/桌面记录带；扩展旧记录可能没有） */
+  profile?: string
+}
+
+export interface TransferHistoryResult {
+  ok: boolean
+  error?: string
+  records?: TransferRecord[]
+}
+
+/** `GET /api/monitor?profile=` 的采样（百分比 0–100，网络 bytes/s，内存 MB/字节） */
+export interface MonitorSample {
+  at?: number
+  cpuPct?: number
+  cpuCorePct?: number[]
+  coreCount?: number
+  memPct?: number
+  memUsedMB?: number
+  memTotalMB?: number
+  memUsed?: number
+  memTotal?: number
+  swapPct?: number
+  swapUsedMB?: number
+  swapTotalMB?: number
+  load?: number[]
+  netRxBps?: number
+  netTxBps?: number
+  netIface?: string
+  disk?: { mount?: string; usedPct?: number; usedMB?: number; totalMB?: number }
+  uptimeSec?: number
+}
+
+export interface MonitorResult {
+  ok?: boolean
+  supported?: boolean
+  profile?: string
+  cached?: boolean
+  sample?: MonitorSample
+  error?: string
+}
+
 export interface BastionApi {
-  connect(req: ConnectRequest): Promise<{ connectionId: string }>
+  connect(req: ConnectRequest): Promise<{ connectionId: string; ok?: boolean; message?: string }>
   answerAuth(nonce: string, value: string | null): Promise<boolean>
   closeConnection(connectionId: string): Promise<void>
   diagnose(connectionId: string): Promise<DiagnoseResult>
@@ -416,4 +706,27 @@ export interface BastionApi {
   onZmodemEvent(cb: (p: ZmodemEventPayload) => void): () => void
   /** 原生文件多选对话框，返回真实本地路径 */
   pickFiles(): Promise<string[]>
+  /** API 基地址（`http://127.0.0.1:18090`，T4 导出；不要在前端硬编码端口） */
+  getApiBase?(): string
+
+  // ---- 部署任务与报告（0.9.8，CLI `/api/deploy/*`）----
+  deployListTasks(): Promise<DeployTaskListResult>
+  deployGetTask(id: string): Promise<DeployTaskDetailResult>
+  /** `id` 传空串/undefined = 交给服务端按任务名自动生成 */
+  deploySaveTask(id: string | undefined, text: string): Promise<DeploySaveResult>
+  deployDeleteTask(id: string): Promise<{ ok: boolean; error?: string }>
+  deployTemplate(profile: string): Promise<DeployTemplateResult>
+  /** 高危命中且未带 confirm 时返回 `{ok:false, needConfirm:true, dangerous}` */
+  deployRun(ids: string[], confirm?: boolean): Promise<DeployRunResult>
+  deployStatus(): Promise<DeployStatusResult>
+  deployStop(): Promise<{ ok: boolean; error?: string }>
+  /** 无报告时返回 `{ok:false, error}`（404，不抛错） */
+  deployLatestReport(): Promise<DeployReportResult>
+  deployRerun(host: string, confirm?: boolean): Promise<DeployRerunResult>
+
+  // ---- 杂项（0.9.8）----
+  sshConfigCandidates(path?: string): Promise<SshConfigCandidatesResult>
+  transferHistory(): Promise<TransferHistoryResult>
+  clearTransferHistory(): Promise<{ ok: boolean; error?: string }>
+  monitorSample(profile: string): Promise<MonitorResult>
 }

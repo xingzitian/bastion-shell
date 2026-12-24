@@ -30,8 +30,44 @@
   function nid(p) { return p + '-' + Date.now().toString(36) + '-' + (++seq); }
   var API_BASE = 'http://127.0.0.1:18090';
   function wsURL() { return API_BASE.replace('http', 'ws') + '/ws'; }
+  function getApiBase() { return API_BASE; }
   function toBytes(s) { return new TextEncoder().encode(s); }
   function toStr(d) { return typeof d === 'string' ? d : new TextDecoder().decode(d); }
+
+  // ---- 统一 JSON 接口（0.4.23 起部署 / 杂项路由；契约 §5）----
+  //
+  // 约定（与 CLI ui 的 extraRoutes 一致）：
+  //   - 成功：HTTP 200 + {ok:true,...}；
+  //   - 业务失败：{ok:false,error} + 400/404/409；**非 2xx 也把解析后的 JSON 原样返回**
+  //     （调用方按 ok / needConfirm 判断，不要只看 HTTP 状态码）；
+  //   - 网络失败（后端起不来等）→ Promise reject（throw）；
+  //   - 2xx 但响应不是 JSON（比如代理返回了错误页）→ throw。
+  function apiJSON(path, opts) {
+    return fetch(API_BASE + path, opts || {}).then(function (r) {
+      return r.text().then(function (text) {
+        var parsed = {};
+        var isJSON = true;
+        if (text) {
+          try { parsed = JSON.parse(text); } catch (e) { isJSON = false; }
+        }
+        if (isJSON) return parsed;
+        if (r.ok) throw new Error('接口返回的不是 JSON（HTTP ' + r.status + '）：' + text.slice(0, 200));
+        return { ok: false, error: 'HTTP ' + r.status + '：' + text.slice(0, 500) };
+      });
+    });
+  }
+  function apiGet(path) { return apiJSON(path); }
+  function apiPost(path, body) {
+    var opts = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
+    if (body !== undefined) opts.body = JSON.stringify(body);
+    return apiJSON(path, opts);
+  }
+  function apiDelete(path) { return apiJSON(path, { method: 'DELETE' }); }
+  // 可选 query 参数：值空/未传就不带（服务端按缺省处理）
+  function optQuery(name, value) {
+    if (value === undefined || value === null || value === '') return '';
+    return '?' + name + '=' + encodeURIComponent(String(value));
+  }
 
   // ---- WS 管理 ----
   var controlWS = {};   // connectionId -> WebSocket（持有 SSH 连接）
@@ -105,11 +141,18 @@
 
   // ---- 连接 ----
   async function connect(req) {
+    req = req || {};
     var profile = req.profile || {};
     var connId = nid('conn');
+    // 认证方式：请求里的优先，其次档案（共享 profiles.jsonc 的 authMethod）；缺省 password。
+    var authMethod = req.authMethod || profile.authMethod || 'password';
+    if (authMethod !== 'key') authMethod = 'password';
+    // 私钥路径：key 认证时用请求 / 档案里的值；空 = 走系统 SSH agent（1Password/OpenSSH/Pageant），
+    // `.pub` 路径也交给 core 判定走 agent（别在这里拦）。
+    var keyPath = authMethod === 'key' ? String(req.privateKeyPath || profile.privateKeyPath || '') : '';
     var passwords = lsGet('passwords', {}); // 现在存 {id: true} 标志，真实密码走后端 DPAPI
     var pw = '';
-    if (req.useStoredPassword) {
+    if (req.useStoredPassword && authMethod !== 'key') {
       pw = await getPassword(profile.id);
       // 旧版本明文密码迁移：后端没有、本地有明文字符串则加密入库
       if (!pw && typeof passwords[profile.id] === 'string' && passwords[profile.id]) {
@@ -119,19 +162,24 @@
     } else {
       pw = req.password || '';
     }
-    // ⚠️ 没有可用凭据就别把请求发出去：空密码会让 SSH 客户端"一个认证方式都没有"，
+    // ⚠️ 只有「密码认证且没有密码」才拦：空密码会让 SSH 客户端"一个认证方式都没有"，
     // 服务端回一句 no supported methods remain —— 用户看不懂，也不知道该干什么
     // （2026-09-16 维护者报：密码在服务器上改过之后，桌面版只给这个报错）。
-    if (!pw && !(req.authMethod === 'key' && req.privateKeyPath)) {
-      var hint = '这个档案还没有可用的密码或私钥 —— 请在这里输入一次密码（可以勾选"保存到本机"）。';
+    // 密钥认证（authMethod='key'）即使没有密码、也没填私钥路径也**放行**：那表示走系统 SSH agent，
+    // 由 core 去找 1Password / OpenSSH / Pageant；找不到时 core 会回可读的错误。
+    if (authMethod !== 'key' && !pw) {
+      var hint = '这个档案是密码认证，本机还没有可用的密码 —— 请在这里输入一次密码（可以勾选"保存到本机"）。';
       emit('connectionStatus', { connectionId: connId, status: 'error', message: hint });
       return { ok: false, message: hint };
     }
     if (req.savePassword && pw) {
       await setPassword(profile.id, pw);
     }
-    passwords[profile.id] = !!pw;
-    lsSet('passwords', passwords);
+    // 本地「存过密码」标志：密钥认证且没取到密码时别把旧标志抹掉（档案可能同时存过密码）。
+    if (pw || authMethod !== 'key') {
+      passwords[profile.id] = !!pw;
+      lsSet('passwords', passwords);
+    }
 
     var msg = {
       type: 'control',
@@ -140,8 +188,14 @@
       port: profile.port || 22,
       user: profile.username,
       password: pw,
-      key: req.authMethod === 'key' ? (req.privateKeyPath || '') : '',
-      passphrase: req.passphrase || ''
+      // 0.4.23：认证方式 / 私钥 / 口令 / 档案代理一并交给 core（uiServer 的 control 处理）：
+      //   - authMethod='key' + key 为空（或 .pub）= 系统 SSH agent；
+      //   - proxy：档案自己的本地 SSH 代理（空=跟随全局/直连；direct=强制直连）；
+      //     全局代理由 Go 启动 core 时用 BASTIONSHELL_PROXY → `--proxy` 传，CLI 侧优先于档案。
+      authMethod: authMethod,
+      key: keyPath,
+      passphrase: req.passphrase || '',
+      proxy: typeof profile.proxy === 'string' ? profile.proxy.trim() : ''
     };
     emit('connectionStatus', { connectionId: connId, status: 'connecting' });
     return openWS(msg, {
@@ -482,6 +536,40 @@
       .catch(function () { return []; });
   }
 
+  // ---- 部署任务 / 报告（0.4.23 契约 §5；后端是 core 的 /api/deploy/*，走 API_BASE）----
+  function deployListTasks() { return apiGet('/api/deploy/tasks'); }
+  function deployGetTask(id) { return apiGet('/api/deploy/task?id=' + encodeURIComponent(id === undefined || id === null ? '' : String(id))); }
+  function deploySaveTask(id, text) {
+    var body = { text: text === undefined || text === null ? '' : String(text) };
+    // id 缺省/空串时不发这个键：交给服务端按文本里的 name 生成
+    if (id !== undefined && id !== null && id !== '') body.id = String(id);
+    return apiPost('/api/deploy/task', body);
+  }
+  function deployDeleteTask(id) {
+    return apiDelete('/api/deploy/task?id=' + encodeURIComponent(id === undefined || id === null ? '' : String(id)));
+  }
+  function deployTemplate(profile) { return apiGet('/api/deploy/template' + optQuery('profile', profile)); }
+  function deployRun(ids, confirm) {
+    var body = { ids: ids || [] };
+    if (confirm !== undefined) body.confirm = !!confirm;
+    return apiPost('/api/deploy/run', body);
+  }
+  function deployStatus() { return apiGet('/api/deploy/status'); }
+  // 无参数但发 `{}`：后端若直接 JSON.parse(body) 也不会被空 body 噎到
+  function deployStop() { return apiPost('/api/deploy/stop', {}); }
+  function deployLatestReport() { return apiGet('/api/deploy/report/latest'); }
+  function deployRerun(host, confirm) {
+    var body = { host: host === undefined || host === null ? '' : String(host) };
+    if (confirm !== undefined) body.confirm = !!confirm;
+    return apiPost('/api/deploy/rerun', body);
+  }
+
+  // ---- 杂项（0.4.23 契约 §5）：ssh-config 候选 / 传输历史 / 性能监控 ----
+  function sshConfigCandidates(path) { return apiGet('/api/ssh-config/candidates' + optQuery('path', path)); }
+  function transferHistory() { return apiGet('/api/transfer-history'); }
+  function clearTransferHistory() { return apiPost('/api/transfer-history/clear', {}); }
+  function monitorSample(profile) { return apiGet('/api/monitor' + optQuery('profile', profile)); }
+
   // ---- 其它 ----
   function answerAuth(nonce, value) {
     var connId = authConnByNonce[nonce];
@@ -591,6 +679,24 @@
     startForward: startForward,
     stopForward: stopForward,
     pickFiles: pickFiles,
+    // 0.4.23：后端地址（T5 不要自己硬编码 18090）
+    getApiBase: getApiBase,
+    // 0.4.23：部署任务 / 报告（契约 §5）
+    deployListTasks: deployListTasks,
+    deployGetTask: deployGetTask,
+    deploySaveTask: deploySaveTask,
+    deployDeleteTask: deployDeleteTask,
+    deployTemplate: deployTemplate,
+    deployRun: deployRun,
+    deployStatus: deployStatus,
+    deployStop: deployStop,
+    deployLatestReport: deployLatestReport,
+    deployRerun: deployRerun,
+    // 0.4.23：杂项（契约 §5）：ssh-config 候选 / 传输历史 / 监控
+    sshConfigCandidates: sshConfigCandidates,
+    transferHistory: transferHistory,
+    clearTransferHistory: clearTransferHistory,
+    monitorSample: monitorSample,
     logToMain: logToMain,
     onAuthPrompt: function (cb) { return on('authPrompt', cb); },
     onConnectionStatus: function (cb) { return on('connectionStatus', cb); },

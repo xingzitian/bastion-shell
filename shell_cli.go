@@ -42,11 +42,11 @@ var endpointPattern = regexp.MustCompile(`端点：(\{[^\n]*\})`)
 
 // cliEndpoint CLI 报告的事实（宿主据此自己写端点文件）
 type cliEndpoint struct {
-	URL       string `json:"url"`
-	Token     string `json:"token"`
-	TermURL   string `json:"termUrl"`
-	Port      int    `json:"port"`
-	ActualPort int   `json:"actualPort"`
+	URL        string `json:"url"`
+	Token      string `json:"token"`
+	TermURL    string `json:"termUrl"`
+	Port       int    `json:"port"`
+	ActualPort int    `json:"actualPort"`
 }
 
 // extractTermURL 从一段日志里取网页终端地址（纯函数，便于单测）。
@@ -89,9 +89,9 @@ var theCliShell cliShell
 // 旁边就是 `bastion-vscode/out/cli/main.js` —— 这个布局应该开箱即用。
 func cliScriptCandidates(exeDir string) []string {
 	return []string{
-		filepath.Join(exeDir, "bastion-cli", "main.js"),                     // 便携部署（旧布局）
-		filepath.Join(exeDir, "bastion-cli", "out", "cli", "main.js"),       // 便携部署（npm 包布局，见 tools/make-portable-cli.mjs）
-		filepath.Join(exeDir, "..", "bastion-cli", "main.js"),               // 上一级
+		filepath.Join(exeDir, "bastion-cli", "main.js"),               // 便携部署（旧布局）
+		filepath.Join(exeDir, "bastion-cli", "out", "cli", "main.js"), // 便携部署（npm 包布局，见 tools/make-portable-cli.mjs）
+		filepath.Join(exeDir, "..", "bastion-cli", "main.js"),         // 上一级
 		filepath.Join(exeDir, "..", "bastion-cli", "out", "cli", "main.js"),
 		filepath.Join(exeDir, "..", "..", "bastion-vscode", "out", "cli", "main.js"),
 		filepath.Join(exeDir, "..", "..", "..", "bastion-vscode", "out", "cli", "main.js"),
@@ -152,6 +152,124 @@ func cliMcpPort() string {
 	return "39311"
 }
 
+// cliProxyFromEnv 读桌面全局代理环境变量 `BASTIONSHELL_PROXY`。
+//
+// 非空时由 Go 在启动 core（`ui`）与 ⚡（`serve`）子进程时追加 `--proxy <value>`：
+// 对 CLI 来说 `--proxy` 是「本地 SSH 代理」（socks5:// / http://，0.4.23 起），
+// 优先级高于档案里的 proxy 与全局设置——与扩展 README「经本地代理连接」的语义一致。
+// 空/未设 = 不追加（档案 proxy 或直连照旧）。
+//
+// ⚠️ 别和 `--shell-base`（Go 壳反向代理地址，桌面内部用）搞混：那个与 SSH 代理无关。
+// ⚠️ 值走独立参数（不是 `--proxy=…`）：CLI 的 parseProxyArg 只认分开写法；也正因如此，
+// CLI `serve` 的参数解析要把 `--proxy` 的值吃掉，别把它当档案名（main.ts cmdServe）。
+func cliProxyFromEnv() string {
+	return strings.TrimSpace(os.Getenv("BASTIONSHELL_PROXY"))
+}
+
+// cliProxyArgs 返回要追加给 CLI 子进程的代理参数（没设就 nil）。
+func cliProxyArgs() []string {
+	v := cliProxyFromEnv()
+	if v == "" {
+		return nil
+	}
+	return []string{"--proxy", v}
+}
+
+// cliDebugArgsFor 把 BASTIONSHELL_DEBUG 的取值映射成 CLI 的 `-v/-vv/-vvv` 参数（纯函数，便于单测）。
+//
+// 映射与 core 的 connectionDebug.parseDebugLevel 保持一致（宽松归一）：
+//
+//	1|v|on|true|verbose|info|-v|--verbose               → -v
+//	2|vv|-vv                                           → -vv
+//	3|vvv|-vvv|debug|trace|all|--debug                 → -vvv
+//	0|off|none|no|false|空|认不出                      → 不追加
+//
+// 注意 `--debug` 在 core 里等价 `-vvv`（不是 `-vv`），这里照抄，免得两边级别不一致。
+func cliDebugArgsFor(raw string) []string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", "0", "off", "none", "no", "false":
+		return nil
+	case "1", "v", "on", "true", "verbose", "info", "-v", "--verbose":
+		return []string{"-v"}
+	case "2", "vv", "-vv":
+		return []string{"-vv"}
+	case "3", "vvv", "-vvv", "debug", "trace", "all", "--debug":
+		return []string{"-vvv"}
+	}
+	// `-vvvv` 之类：与 core 一样按 v 的个数算、夹到 3（`-v` = 1 级）
+	if strings.HasPrefix(s, "-") && len(s) > 1 && strings.Trim(s[1:], "v") == "" {
+		lv := len(s) - 1
+		if lv > 3 {
+			lv = 3
+		}
+		return []string{"-" + strings.Repeat("v", lv)}
+	}
+	return nil
+}
+
+// cliDebugArgs 返回要追加给 CLI 子进程的调试参数（映射 BASTIONSHELL_DEBUG）。
+//
+// 为什么显式追加：CLI 自己也会读 BASTIONSHELL_DEBUG（env 自然继承给子进程，两者取较大），
+// 这里再显式映射成 `-v/-vv/-vvv` 是为了让「桌面拉起的 core/⚡ 开了几级调试」在命令参数里
+// 一眼可见（排障时看日志/进程参数就知道），行为与只靠 env 完全一致。
+// 日志落点：`%APPDATA%\bastionshell\bastionshell.log`（initLog 已把 log 输出写到那里）——
+//   - core 界面后端（ui）的 stderr：`startUiBackend` 逐块记，前缀 `[core-ui]`；
+//   - ⚡ 终端宿主（serve）的 stderr：`startCliShell` 逐块转记，前缀 `[cli-serve]`
+//     （⚡ 是隐藏控制台，不转记的话开了 -v 也看不到任何调试时间线）。
+func cliDebugArgs() []string {
+	return cliDebugArgsFor(os.Getenv("BASTIONSHELL_DEBUG"))
+}
+
+// buildServeArgs 组装 ⚡（`serve`）子进程的 argv（纯函数，便于单测）：
+//
+//	node <js> serve <profiles...> --print-endpoint --parent-pid <pid>
+//	     [--mcp-file <f> --port <p>] --passwords-stdin [--proxy <url>] [-v|-vv|-vvv]
+//
+// ⚠️ 顺序与历史一致：`--proxy` 与 `-v` 放最后（CLI 的 stripDebugFlags / parseProxyArg 都按
+// 全量 argv 扫，位置无关）；`--proxy` 的值由 CLI `serve` 的参数解析跳过，不能当档案名。
+func buildServeArgs(js string, profiles []string, mcpFile, mcpPort string, parentPid int) []string {
+	args := append([]string{js, "serve"}, profiles...)
+	args = append(args, "--print-endpoint")
+	// 桌面被强杀时别留孤儿 node（CLI 每 5s 看一眼父进程）
+	args = append(args, "--parent-pid", strconv.Itoa(parentPid))
+	if mcpFile != "" {
+		args = append(args, "--mcp-file", mcpFile, "--port", mcpPort)
+	}
+	args = append(args, "--passwords-stdin")
+	// 全局代理（BASTIONSHELL_PROXY）与连接调试（BASTIONSHELL_DEBUG）→ 追加给 CLI。
+	args = append(args, cliProxyArgs()...)
+	args = append(args, cliDebugArgs()...)
+	return args
+}
+
+// buildUiArgs 组装 core 界面后端（`ui`）子进程的 argv（纯函数，便于单测）：
+//
+//	node <js> ui --port <corePort> --shell-base http://127.0.0.1:<goPort> --parent-pid <pid>
+//	     [--proxy <url>] [-v|-vv|-vvv] [--mcp-port <p>] [--print-endpoint] [--passwords-stdin]
+//
+// ⚠️ `--shell-base` 是 Go 壳反向代理地址（桌面内部用），`--proxy` 是本地 SSH 代理（0.4.23 起）——
+// 两个不能混（0.4.13 撞名导致界面会话全连不上）。mcpFile != "" 只决定是否 `--print-endpoint`
+// （端点文件由宿主写，子进程写 %APPDATA% 可能被拒），不传 `--mcp-file`。
+func buildUiArgs(js string, corePort, goPort, mcpPort int, mcpFile string, parentPid int, passwordsStdin bool) []string {
+	args := []string{js, "ui", "--port", strconv.Itoa(corePort), "--shell-base", "http://127.0.0.1:" + strconv.Itoa(goPort), "--parent-pid", strconv.Itoa(parentPid)}
+	// 全局代理与连接调试：ui 的 --proxy 是本地 SSH 代理（不是 --shell-base）。
+	args = append(args, cliProxyArgs()...)
+	args = append(args, cliDebugArgs()...)
+	if mcpPort > 0 {
+		args = append(args, "--mcp-port", strconv.Itoa(mcpPort))
+	}
+	if mcpFile != "" {
+		args = append(args, "--print-endpoint")
+	}
+	if passwordsStdin {
+		// 档案密码经 **stdin** 传给 core（与 ⚡ 那条 --passwords-stdin 同一套：
+		// 不进 argv、不落盘，只在子进程内存里）。
+		args = append(args, "--passwords-stdin")
+	}
+	return args
+}
+
 // startCliShell 起 CLI 宿主并等到网页终端地址（最多 40s）。
 func startCliShell(profiles []string, passwords map[string]string) (string, error) {
 	theCliShell.mu.Lock()
@@ -167,14 +285,7 @@ func startCliShell(profiles []string, passwords map[string]string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	args := append([]string{js, "serve"}, profiles...)
-	args = append(args, "--print-endpoint")
-	// 桌面被强杀时别留孤儿 node（CLI 每 5s 看一眼父进程）
-	args = append(args, "--parent-pid", strconv.Itoa(os.Getpid()))
-	if mf := legacyMcpFile(); mf != "" {
-		args = append(args, "--mcp-file", mf, "--port", cliMcpPort())
-	}
-	args = append(args, "--passwords-stdin")
+	args := buildServeArgs(js, profiles, legacyMcpFile(), cliMcpPort(), os.Getpid())
 	cmd := exec.Command("node", args...)
 	hideWindow(cmd) // 不弹控制台窗口（用户 2026-11-23 报"窗口一闪而过"）
 	stderr, err := cmd.StderrPipe()
@@ -209,6 +320,12 @@ func startCliShell(profiles []string, passwords map[string]string) (string, erro
 		for {
 			n, err := stderr.Read(buf)
 			if n > 0 {
+				// CLI 的 stderr 是连接调试（-v/-vv/-vvv）时间线/进度/报错的唯一出口；⚡ 是隐藏控制台，
+				// 不转记到日志文件的话，BASTIONSHELL_DEBUG 开了也看不到任何东西。
+				// 落点与 core-ui 相同（%APPDATA%\bastionshell\bastionshell.log），前缀 [cli-serve]。
+				if chunk := strings.TrimRight(string(buf[:n]), "\r\n"); chunk != "" {
+					log.Printf("[cli-serve] %s", chunk)
+				}
 				mu.Lock()
 				tail.Write(buf[:n])
 				acc := tail.String()
@@ -427,7 +544,7 @@ func registerCliShellRoutes(mux *http.ServeMux) {
 			"token":      ep.Token,
 			"port":       ep.Port,
 			"actualPort": ep.ActualPort,
-			"writeError": werr, // 非空 = 宿主没写成 mcp.json（见 /api/shell/fs-probe）
+			"writeError": werr,     // 非空 = 宿主没写成 mcp.json（见 /api/shell/fs-probe）
 			"pid":        childPid, // CLI 子进程 pid：前端/测试用它判断有没有重复 spawn
 		})
 	})
@@ -534,32 +651,25 @@ func truncateForLog(s string, n int) string {
 	}
 	return s[:n] + "…"
 }
-// startUiBackend 拉起「核心界面后端」：node <cli> ui --port 18090 --proxy http://127.0.0.1:<goPort>
+
+// startUiBackend 拉起「核心界面后端」：node <cli> ui --port 18090 --shell-base http://127.0.0.1:<goPort>
 //
 // 这是"统一核心"的第一步：界面继续用 18090 那套 HTTP/WS 协议，但服务方换成 core；
 // 还没迁进 core 的接口（secret/upload/forwards/pick-files/shell）由 core 反向代理给 Go。
+// ⚠️ 0.4.23 起 Go 壳地址必须用 `--shell-base`：`--proxy` 已归「本地 SSH 代理」——
+// 0.4.13 两者撞名时 core 会把 Go 壳端口当本地代理，界面会话全连不上（2026-12-24 查到）。
 // 隐藏窗口、跟着父进程退出（--parent-pid），用户看不到任何命令行。
 func startUiBackend(corePort, goPort, mcpPort int, mcpFile string) error {
 	js, err := cliScriptPath()
 	if err != nil {
 		return err
 	}
-	args := []string{js, "ui", "--port", strconv.Itoa(corePort), "--proxy", "http://127.0.0.1:" + strconv.Itoa(goPort), "--parent-pid", strconv.Itoa(os.Getpid())}
-	uiMcpRequestPort = mcpPort
-	if mcpPort > 0 {
-		args = append(args, "--mcp-port", strconv.Itoa(mcpPort))
-	}
-	if mcpFile != "" {
-		// 不传 --mcp-file：由 Go 解析 --print-endpoint 的端点行并自己写（子进程写可能被拒）
-		args = append(args, "--print-endpoint")
-	}
 	// AI 新建连接（bastion_connect）在桌面这条链路上要能真的连：把 DPAPI 里存过的
 	// 档案密码经 **stdin** 传给 core（与 ⚡ 那条 --passwords-stdin 同一套：
 	// 不进 argv、不落盘，只在子进程内存里）。
 	pw := secretPasswordsForProfiles()
-	if len(pw) > 0 {
-		args = append(args, "--passwords-stdin")
-	}
+	args := buildUiArgs(js, corePort, goPort, mcpPort, mcpFile, os.Getpid(), len(pw) > 0)
+	uiMcpRequestPort = mcpPort
 	cmd := exec.Command("node", args...)
 	hideWindow(cmd)
 	stderr, _ := cmd.StderrPipe()
@@ -672,5 +782,6 @@ func coreShellPid() int {
 	}
 	return 0
 }
+
 // uiMcpRequestPort 桌面向 core 请求的 MCP 端口（39311）；写 mcp.json 时用它当 port 字段。
 var uiMcpRequestPort int

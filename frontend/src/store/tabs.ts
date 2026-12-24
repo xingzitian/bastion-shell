@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { useSplitStore } from './split'
 import { useBroadcastStore } from './broadcast'
+import { useReadOnlyStore } from './readOnly'
 import { findGroupOfSession } from '../lib/groupTree'
 import type { BastionApi } from '../shared/types'
 
@@ -60,6 +61,7 @@ export const useTabsStore = create<TabsState>()((set, get) => ({
   removeTab: (sessionId) => {
     set((s) => ({ tabs: s.tabs.filter((t) => t.sessionId !== sessionId) }))
     useBroadcastStore.getState().prune(sessionId)
+    useReadOnlyStore.getState().clear(sessionId)
     useSplitStore.getState().removeSession(sessionId)
   },
 
@@ -70,6 +72,7 @@ export const useTabsStore = create<TabsState>()((set, get) => ({
       ),
       activeTabId: s.activeTabId === oldSessionId ? newSessionId : s.activeTabId
     }))
+    useReadOnlyStore.getState().rebind(oldSessionId, newSessionId)
   },
 
   closeTab: (sessionId) => {
@@ -79,8 +82,11 @@ export const useTabsStore = create<TabsState>()((set, get) => ({
     get().removeTab(sessionId)
   },
 
-  removeTabsOfConnection: (connectionId) =>
-    set((s) => ({ tabs: s.tabs.filter((t) => t.connectionId !== connectionId) })),
+  removeTabsOfConnection: (connectionId) => {
+    const removed = get().tabs.filter((t) => t.connectionId === connectionId).map((t) => t.sessionId)
+    set((s) => ({ tabs: s.tabs.filter((t) => t.connectionId !== connectionId) }))
+    for (const sid of removed) useReadOnlyStore.getState().clear(sid)
+  },
 
   setActiveTab: (id) => set({ activeTabId: id }),
 

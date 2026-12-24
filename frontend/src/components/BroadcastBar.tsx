@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { bus } from '../lib/bus'
 import { analyzePaste, mergeContinuation } from '../lib/smartPaste'
+import { useReadOnlyStore } from '../store/readOnly'
 
 interface Props {
   visible: boolean
@@ -19,6 +20,10 @@ export function BroadcastBar({ visible, targets }: Props) {
   const [histIdx, setHistIdx] = useState(-1)
   const inputRef = useRef<HTMLInputElement>(null)
   const composingRef = useRef(false)
+  // 只读锁：群发同样属于人工键盘输入，只读会话不接收（清空/统计按可写目标算）
+  const readOnlyIds = useReadOnlyStore((s) => s.ids)
+  const writableTargets = targets.filter((sid) => !readOnlyIds[sid])
+  const lockedCount = targets.length - writableTargets.length
 
   useEffect(() => {
     if (visible) inputRef.current?.focus()
@@ -26,7 +31,10 @@ export function BroadcastBar({ visible, targets }: Props) {
 
   const sendToTargets = (data: string): void => {
     if (!data) return
-    for (const sid of targets) window.bastion.writeSession(sid, data)
+    for (const sid of targets) {
+      if (readOnlyIds[sid]) continue
+      window.bastion.writeSession(sid, data)
+    }
   }
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
@@ -103,15 +111,20 @@ export function BroadcastBar({ visible, targets }: Props) {
 
   return (
     <div className={`broadcast-bar ${visible ? 'visible' : ''}`}>
-      <span className="bcast-bar-label">📡 群发 {targets.length} 台</span>
+      <span className="bcast-bar-label">
+        📡 群发 {writableTargets.length} 台
+        {lockedCount > 0 ? `（${lockedCount} 台只读已跳过）` : ''}
+      </span>
       <input
         ref={inputRef}
         className="bcast-bar-input"
         value={value}
-        disabled={targets.length === 0}
+        disabled={writableTargets.length === 0}
         placeholder={
           targets.length === 0
             ? '先在会话标签上点 📡 标记目标机器'
+            : writableTargets.length === 0
+              ? '目标会话都开了只读锁 —— 先关闭只读再群发'
             : '实时群发输入栏：Tab 补全 / 退格 / ↑↓ 历史 / 回车执行并清空 / Ctrl+C 中断'
         }
         onKeyDown={onKeyDown}

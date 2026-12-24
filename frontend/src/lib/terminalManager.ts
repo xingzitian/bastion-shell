@@ -8,6 +8,7 @@ import { toXtermTheme } from './theme'
 import { bus } from './bus'
 import { analyzePaste, mergeContinuation, getRememberedPasteChoice, PasteChoice } from './smartPaste'
 import { useTerminalInfoStore } from '../store/terminalInfo'
+import { isSessionReadOnly } from '../store/readOnly'
 import type { HighlightRule, TerminalTheme } from '../shared/types'
 
 export interface PasteAsk {
@@ -61,6 +62,7 @@ class TerminalManager {
     const element = document.createElement('div')
     element.className = 'terminal'
 
+    // `copyOnSelect` 是 xterm 运行时支持的选项（选中即复制），但 5.5 的 typings 没列 → 断言绕过类型
     const terminal = new Terminal({
       cursorBlink: true,
       fontSize: 13,
@@ -71,9 +73,9 @@ class TerminalManager {
       // 禁用 xterm 内置括号粘贴包裹（堡垒机菜单声明支持却不解析，包裹会产生 0~/1~ 垃圾）
       ignoreBracketedPasteMode: true,
       // 浏览器版：选中即复制（MobaXterm/Putty 风格），规避 Ctrl+Shift+C 被 Edge 占用为审查元素
-      copyOnSelect: true,
+      ...({ copyOnSelect: true } as Record<string, unknown>),
       theme: toXtermTheme(config.theme)
-    })
+    } as ConstructorParameters<typeof Terminal>[0])
     const fit = new FitAddon()
     terminal.loadAddon(fit)
     terminal.loadAddon(
@@ -210,6 +212,10 @@ class TerminalManager {
   pasteAs(sessionId: string, mode: PasteChoice, text: string): void {
     const entry = this.entries.get(sessionId)
     if (!entry) return
+    if (isSessionReadOnly(sessionId)) {
+      bus.emit('ui:toast', { kind: 'info', text: '当前会话只读锁已开启：已拦截粘贴输入（MFA / 上传 / AI 不受影响）' })
+      return
+    }
     this.sendInput(entry, mode === 'raw' ? text : mergeContinuation(text))
     bus.emit('ui:toast', { kind: 'info', text: mode === 'raw' ? '已原样粘贴多行内容' : '已合并为单行粘贴' })
   }
@@ -345,9 +351,16 @@ class TerminalManager {
 
   private sendInput(entry: TerminalEntry, data: string): void {
     if (entry.closed || entry.disposed) return
+    // 只读锁：拦截该会话的人工键盘输入（键盘/粘贴都走 onData → sendInput）；
+    // MFA 应答、上传、AI 命令等走别的路径，不受影响。
+    if (isSessionReadOnly(entry.sessionId)) return
     const targets = entry.config.broadcastTargets
     if (targets.includes(entry.sessionId) && targets.length > 1) {
-      for (const sid of targets) window.bastion.writeSession(sid, data)
+      // 广播目标里处于只读锁的会话同样不写（只拦人工键盘，不拦其它路径）
+      for (const sid of targets) {
+        if (isSessionReadOnly(sid)) continue
+        window.bastion.writeSession(sid, data)
+      }
     } else {
       window.bastion.writeSession(entry.sessionId, data)
     }
@@ -384,6 +397,10 @@ class TerminalManager {
   }
 
   private pasteText(entry: TerminalEntry, raw: string, forceAsk: boolean): void {
+    if (isSessionReadOnly(entry.sessionId)) {
+      bus.emit('ui:toast', { kind: 'info', text: '当前会话只读锁已开启：已拦截粘贴输入（MFA / 上传 / AI 不受影响）' })
+      return
+    }
     const cleaned = raw.replace(/\x1b\[200~/g, '').replace(/\x1b\[201~/g, '')
     if (!/[\r\n]/.test(cleaned)) {
       this.sendInput(entry, cleaned)

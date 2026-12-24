@@ -39,6 +39,15 @@ export function persistTasks(tasks: DeployTask[]): void {
   }
 }
 
+/** 清掉旧 localStorage 任务（迁移到共享任务全部成功后调用） */
+export function clearTasks(): void {
+  try {
+    localStorage.removeItem(LS_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
 export function newId(): string {
   return `deploy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }

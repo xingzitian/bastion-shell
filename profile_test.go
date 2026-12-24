@@ -394,3 +394,236 @@ func TestProfileRoutesSharedFile(t *testing.T) {
 		t.Fatalf("删除后共享文件里不该还有档案：%+v", left)
 	}
 }
+
+// ───────────────────────── 代理 / SSH agent 字段（0.4.23）─────────────────────────
+//
+// 0.4.23 起档案多了 `proxy`（本地 SSH 代理），且 authMethod=key + 空 privateKeyPath = 系统 SSH agent。
+// 这一组盯的是：proxy 能读写/清空、不传时别抹掉旧值、未知字段照旧保留；agent 切换时旧私钥路径必须清掉。
+
+func TestProfileProxyRoundTrip(t *testing.T) {
+	dir := withProfilesDir(t)
+	store := newProfileStore()
+	store.load()
+	if err := store.upsert(Profile{
+		Name: "经代理", Host: "10.0.0.20", Port: 22, Username: "u", AuthMethod: "password",
+		Proxy: "socks5://127.0.0.1:7890",
+	}); err != nil {
+		t.Fatalf("写入失败：%v", err)
+	}
+	again := newProfileStore()
+	again.load()
+	got := again.snapshot()
+	if len(got) != 1 || got[0].Proxy != "socks5://127.0.0.1:7890" {
+		t.Fatalf("proxy 没读回来：%+v", got)
+	}
+	text := readProfilesFile(t, dir)
+	if !strings.Contains(text, `"proxy": "socks5://127.0.0.1:7890"`) {
+		t.Fatalf("proxy 没写进共享文件：\n%s", text)
+	}
+	// 文件头说明里要写清 proxy 字段（用户直接改共享文件时看得到）
+	if !strings.Contains(text, "本地代理") {
+		t.Fatalf("共享文件头说明缺 proxy 字段说明：\n%s", text)
+	}
+}
+
+func TestProfileRoutesProxySaveAndClear(t *testing.T) {
+	dir := withProfilesDir(t)
+	mux := http.NewServeMux()
+	registerProfileRoutes(mux, newProfileStore())
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/profiles", strings.NewReader(body)))
+		return rec
+	}
+	get := func() []Profile {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/profiles", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET 应该 200，得到 %d", rec.Code)
+		}
+		var list []Profile
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+			t.Fatalf("解析 GET 失败：%v（%s）", err, rec.Body.String())
+		}
+		return list
+	}
+
+	// 保存：带 proxy（前后空白要去掉）
+	if rec := post(`{"id":"p","name":"p","host":"10.0.0.10","port":22,"username":"u",` +
+		`"authMethod":"password","mode":"direct","proxy":"  socks5://127.0.0.1:7890  "}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST 应该 200，得到 %d：%s", rec.Code, rec.Body.String())
+	}
+	if list := get(); len(list) != 1 || list[0].Proxy != "socks5://127.0.0.1:7890" {
+		t.Fatalf("GET 没带出 proxy：%+v", list)
+	}
+	if text := readProfilesFile(t, dir); !strings.Contains(text, `"proxy": "socks5://127.0.0.1:7890"`) {
+		t.Fatalf("proxy 没写回共享文件：\n%s", text)
+	}
+
+	// 显式空串 = 清空 proxy（回到跟随全局/直连）
+	if rec := post(`{"id":"p","name":"p","host":"10.0.0.10","port":22,"username":"u",` +
+		`"authMethod":"password","mode":"direct","proxy":""}`); rec.Code != http.StatusOK {
+		t.Fatalf("清空 proxy 的 POST 应该 200，得到 %d：%s", rec.Code, rec.Body.String())
+	}
+	if list := get(); len(list) != 1 || list[0].Proxy != "" {
+		t.Fatalf("proxy 应该被清空：%+v", list)
+	}
+	// 注意不能直接搜 URL：文件头注释里有 socks5://127.0.0.1:7890 的示例；要解析数组看 entry 里还有没有 proxy 键
+	text := readProfilesFile(t, dir)
+	var entries []map[string]any
+	if err := parseJSONC(text, &entries); err != nil {
+		t.Fatalf("解析共享文件失败：%v\n%s", err, text)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("共享文件里应该 1 条：%+v", entries)
+	}
+	if _, has := entries[0]["proxy"]; has {
+		t.Fatalf("清空后 entry 里还留着 proxy 键：%+v\n%s", entries[0], text)
+	}
+
+	// direct = 强制直连（值原样保留）
+	if rec := post(`{"name":"p","host":"10.0.0.10","port":22,"username":"u","authMethod":"password","proxy":"direct"}`); rec.Code != http.StatusOK {
+		t.Fatalf("写 direct 应该 200，得到 %d：%s", rec.Code, rec.Body.String())
+	}
+	if list := get(); len(list) != 1 || list[0].Proxy != "direct" {
+		t.Fatalf("direct 没保存：%+v", list)
+	}
+}
+
+func TestProfilePostWithoutProxyKeepsExisting(t *testing.T) {
+	// 请求里**没有 proxy 键** = 保留旧值（老界面 / ssh-config 覆盖导入时不抹掉已有代理）；
+	// 显式 `"proxy": ""` 才是清空（见上一个用例）。
+	dir := withProfilesDir(t)
+	mux := http.NewServeMux()
+	registerProfileRoutes(mux, newProfileStore())
+	post := func(body string) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/profiles", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST 应该 200，得到 %d：%s", rec.Code, rec.Body.String())
+		}
+	}
+	post(`{"name":"p","host":"10.0.0.10","port":22,"username":"u","authMethod":"password","proxy":"http://127.0.0.1:7891"}`)
+	// 老客户端：整份档案里没有 proxy 字段（比如导入覆盖）
+	post(`{"name":"p","host":"10.0.0.11","port":2200,"username":"u2","authMethod":"password"}`)
+
+	reloaded := newProfileStore()
+	reloaded.load()
+	list := reloaded.snapshot()
+	if len(list) != 1 {
+		t.Fatalf("应该只有 1 条：%+v", list)
+	}
+	if list[0].Host != "10.0.0.11" || list[0].Port != 2200 {
+		t.Fatalf("其它字段应该正常更新：%+v", list[0])
+	}
+	if list[0].Proxy != "http://127.0.0.1:7891" {
+		t.Fatalf("没带 proxy 的保存把旧代理抹掉了：%+v", list[0])
+	}
+	if text := readProfilesFile(t, dir); !strings.Contains(text, "http://127.0.0.1:7891") {
+		t.Fatalf("共享文件里 proxy 丢了：\n%s", text)
+	}
+}
+
+func TestProfileProxyPreservesUnknownFields(t *testing.T) {
+	// 扩展侧写进来的未知字段 + proxy：桌面改别的字段时两者都要原样留着。
+	dir := withProfilesDir(t)
+	original := profilesHeader + "\n" + `[
+  {
+    "name": "生产堡垒机",
+    "host": "10.0.0.10",
+    "port": 22,
+    "username": "deploy",
+    "authMethod": "password",
+    "mode": "bastion",
+    "proxy": "socks5://127.0.0.1:7890",
+    "aliases": ["prod", "生产"],
+    "someFutureField": { "nested": [1, 2, 3] }
+  }
+]
+`
+	if err := os.WriteFile(filepath.Join(dir, profileSharedFile), []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := newProfileStore()
+	store.load()
+	if err := store.upsert(Profile{
+		Name: "生产堡垒机", Host: "10.0.0.10", Port: 2200,
+		Username: "deploy", AuthMethod: "password", Mode: "bastion",
+	}); err != nil {
+		t.Fatalf("更新失败：%v", err)
+	}
+	text := readProfilesFile(t, dir)
+	for _, want := range []string{"proxy", "socks5://127.0.0.1:7890", "aliases", "prod", "someFutureField", "nested"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("写回时丢了字段/值 %q：\n%s", want, text)
+		}
+	}
+	reloaded := newProfileStore()
+	reloaded.load()
+	if got := reloaded.snapshot()[0]; got.Proxy != "socks5://127.0.0.1:7890" {
+		t.Fatalf("读回来的 proxy 不对：%+v", got)
+	}
+}
+
+func TestProfileKeyAgentClearsStalePrivateKeyPath(t *testing.T) {
+	dir := withProfilesDir(t)
+	mux := http.NewServeMux()
+	registerProfileRoutes(mux, newProfileStore())
+	post := func(body string) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/profiles", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST 应该 200，得到 %d：%s", rec.Code, rec.Body.String())
+		}
+	}
+	// 先建一个「指定私钥」的密钥档案
+	post(`{"name":"p","host":"h","port":22,"username":"u","authMethod":"key","privateKeyPath":"/home/me/.ssh/id_ed25519","mode":"direct"}`)
+	// 用户改成走系统 SSH agent：authMethod=key 但不填 privateKeyPath（或空串）
+	post(`{"name":"p","host":"h","port":22,"username":"u","authMethod":"key","mode":"direct"}`)
+
+	store := newProfileStore()
+	store.load()
+	got := store.snapshot()
+	if len(got) != 1 {
+		t.Fatalf("应该只有 1 条：%+v", got)
+	}
+	if got[0].AuthMethod != "key" || got[0].PrivateKeyPath != "" {
+		t.Fatalf("key + 空 privateKeyPath 应该清掉旧路径（= agent）：%+v", got[0])
+	}
+	if text := readProfilesFile(t, dir); strings.Contains(text, "id_ed25519") {
+		t.Fatalf("旧私钥路径还留在共享文件里（会把 agent 档案继续按私钥连）：\n%s", text)
+	}
+
+	// 直接调用 upsert 走同样的语义
+	store2 := newProfileStore()
+	store2.load()
+	if err := store2.upsert(Profile{Name: "p", Host: "h", Port: 22, Username: "u", AuthMethod: "key", PrivateKeyPath: "/k"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store2.upsert(Profile{Name: "p", Host: "h", Port: 22, Username: "u", AuthMethod: "key"}); err != nil {
+		t.Fatal(err)
+	}
+	store3 := newProfileStore()
+	store3.load()
+	if got := store3.snapshot()[0]; got.AuthMethod != "key" || got.PrivateKeyPath != "" {
+		t.Fatalf("upsert 切换到 agent 时没清掉旧路径：%+v", got)
+	}
+}
+
+func TestProfilePostKeyWithPubPathSaved(t *testing.T) {
+	// privateKeyPath 填成 .pub：桌面侧原样保存（走 agent 由 core 的 classifyKeyPath 判定，不在 Go 拦）。
+	withProfilesDir(t)
+	mux := http.NewServeMux()
+	registerProfileRoutes(mux, newProfileStore())
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/profiles",
+		strings.NewReader(`{"name":"pub","host":"h","port":22,"username":"u","authMethod":"key","privateKeyPath":"/home/me/.ssh/id_ed25519.pub"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST 应该 200，得到 %d：%s", rec.Code, rec.Body.String())
+	}
+	store := newProfileStore()
+	store.load()
+	if got := store.snapshot()[0]; got.AuthMethod != "key" || got.PrivateKeyPath != "/home/me/.ssh/id_ed25519.pub" {
+		t.Fatalf(".pub 路径应该原样保存：%+v", got)
+	}
+}

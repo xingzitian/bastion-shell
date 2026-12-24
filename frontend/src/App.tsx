@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { CliShellView } from './components/CliShellView'
 import { CliGroupDialog } from './components/CliGroupDialog'
 import { CliPasswordDialog } from './components/CliPasswordDialog'
-import type { AuthPromptPayload, ConnectionProfile, DeployTask } from './shared/types'
+import type { AuthPromptPayload, ConnectionProfile } from './shared/types'
 import { ConnectDialog, ConnectDialogResult } from './components/ConnectDialog'
 import { AuthPromptDialog } from './components/AuthPromptDialog'
 import { QuickCommandsDialog } from './components/QuickCommandsDialog'
@@ -16,8 +16,13 @@ import { PortsPanel } from './components/PortsPanel'
 import { AiAccessDialog } from './components/AiAccessDialog'
 import { CredentialDialog } from './components/CredentialDialog'
 import type { AiAccess } from './shared/types'
-import { DeployDialog } from './components/DeployDialog'
+import { DeployPage } from './components/DeployPage'
+import { DeployReportDialog } from './components/DeployReportDialog'
+import { SshConfigImportDialog } from './components/SshConfigImportDialog'
+import { TransferHistoryDialog } from './components/TransferHistoryDialog'
+import { MonitorBar } from './components/MonitorBar'
 import { bus } from './lib/bus'
+import { errText } from './lib/bastion'
 import { findGroupOfSession, collectGroupIds } from './lib/groupTree'
 import { getTerminalManager } from './lib/terminalManager'
 import { useTabsStore } from './store/tabs'
@@ -28,6 +33,7 @@ import { usePrefsStore } from './store/prefs'
 import { useTransfersStore } from './store/transfers'
 import { useTerminalInfoStore } from './store/terminalInfo'
 import { useUploadStore, OVERWRITE_LABEL, OVERWRITE_HINT } from './store/upload'
+import { useReadOnlyStore } from './store/readOnly'
 import { initSubscriptions } from './store/subscriptions'
 
 interface Toast {
@@ -67,6 +73,7 @@ export default function App() {
   const transfers = useTransfersStore((s) => s.transfers)
   const termSizes = useTerminalInfoStore((s) => s.sizes)
   const uploadOverwrite = useUploadStore((s) => s.overwrite)
+  const readOnlyIds = useReadOnlyStore((s) => s.ids)
 
   // ---- App 本地状态（弹窗/瞬态）----
   const [showConnect, setShowConnect] = useState<{ open: boolean; preset?: ConnectionProfile }>({ open: false })
@@ -99,11 +106,14 @@ export default function App() {
       /* 后端没起来时静默：页面会显示读取失败 */
     }
   }
-  const [deployTarget, setDeployTarget] = useState<ConnectionInfo | null>(null)
-  const [deployProgress, setDeployProgress] = useState<{
-    taskName: string
-    hosts: { host: string; status: 'pending' | 'running' | 'done' | 'error' }[]
-  } | null>(null)
+  /** 部署任务页（0.9.8：替换旧 DeployDialog；presetProfile=新建任务默认档案） */
+  const [showDeploy, setShowDeploy] = useState<{ presetProfile?: string } | null>(null)
+  /** 部署报告面板（失败自动打开 / 侧栏「报告」/ 部署页「最近报告」） */
+  const [showReport, setShowReport] = useState(false)
+  /** 报告关闭/重跑后递增 → 部署页刷新列表与最近报告 */
+  const [deployRefreshTick, setDeployRefreshTick] = useState(0)
+  const [showSshImport, setShowSshImport] = useState(false)
+  const [showTransferHistory, setShowTransferHistory] = useState(false)
   const [batchTarget, setBatchTarget] = useState<ConnectionInfo | null>(null)
   const [uiTheme, setUiTheme] = useState<'light' | 'dark'>(() => {
     try {
@@ -293,7 +303,7 @@ export default function App() {
       const upsert = useConnectionsStore.getState().upsert
       upsert(pendingId, info)
       try {
-        const { connectionId } = await window.bastion.connect({
+        const connRes = await window.bastion.connect({
           profile,
           password: opts.password,
           bastionMode: 'menu',
@@ -306,6 +316,11 @@ export default function App() {
           useStoredPassphrase: opts.useStoredPassphrase,
           savePassphrase: opts.savePassphrase
         })
+        // shim 对「密码认证但没有可用密码」等前置校验失败会 resolve {ok:false,message}（不 throw）
+        const connectionId = connRes && connRes.connectionId
+        if (!connectionId) {
+          throw new Error((connRes && connRes.message) || '连接失败：后端未返回 connectionId')
+        }
         upsert(connectionId, { host: profile.host, username: profile.username, profile })
         useConnectionsStore.getState().remove(pendingId)
         if (reopenSessionId) {
@@ -327,15 +342,31 @@ export default function App() {
 
   // ---- 档案 / 快捷命令 / 高亮 / 主题 ----
   const saveProfile = useCallback(
-    async (p: ConnectionProfile) => {
+    async (p: ConnectionProfile): Promise<boolean> => {
       try {
         const saved = await window.bastion.saveProfile(p)
-        usePrefsStore.getState().upsertProfile(saved)
+        // shim 返回提交的 body（可能缺服务端回读字段）；空值字段兜底回填
+        usePrefsStore.getState().upsertProfile({ ...p, ...saved })
+        return true
       } catch (err) {
-        toast('error', `保存档案失败: ${err instanceof Error ? err.message : String(err)}`)
+        toast('error', `保存档案失败: ${errText(err)}`)
+        return false
       }
     },
     [toast]
+  )
+
+  /** 连接对话框「仅保存档案」：只写 profiles.jsonc，不发起连接 */
+  const saveProfileOnly = useCallback(
+    async (p: ConnectionProfile): Promise<boolean> => {
+      const ok = await saveProfile(p)
+      if (ok) {
+        setShowConnect({ open: false })
+        toast('success', `档案已保存：${p.name}`)
+      }
+      return ok
+    },
+    [saveProfile, toast]
   )
 
   const deleteProfile = useCallback(
@@ -496,84 +527,6 @@ export default function App() {
     [toast, autoSelectInMenu]
   )
 
-  // ---- 批量部署：逐台 开会话 → 选机 → 选用户 → 前置命令 → 上传 → 跑脚本 ----
-  const runDeploy = useCallback(
-    async (
-      conn: ConnectionInfo,
-      opts: { taskName: string; hosts: string[]; uploads: string[]; preCommand: string; script: string; userChoice: string }
-    ) => {
-      let ok = 0
-      let failed = 0
-      const firstSessionIds: string[] = []
-      // 初始化进度面板
-      setDeployProgress({ taskName: opts.taskName, hosts: opts.hosts.map((h) => ({ host: h, status: 'pending' })) })
-      for (let i = 0; i < opts.hosts.length; i++) {
-        const host = opts.hosts[i]
-        const mark = (status: 'running' | 'done' | 'error'): void => {
-          setDeployProgress((p) =>
-            p ? { ...p, hosts: p.hosts.map((h, j) => (j === i ? { ...h, status } : h)) } : p
-          )
-        }
-        mark('running')
-        try {
-          const { sessionId } = await window.bastion.openSession({ connectionId: conn.id, cols: 100, rows: 30 })
-          useTabsStore.getState().addTab(conn.id, sessionId, host)
-          useSplitStore.getState().addSession(sessionId)
-          firstSessionIds.push(sessionId)
-          // 过堡垒机菜单选主机
-          await autoSelectInMenu(sessionId, host)
-          // 堡垒机二级菜单：选择用户（默认 1）
-          await new Promise<void>((r) => setTimeout(r, 1500))
-          window.bastion.writeSession(sessionId, `${opts.userChoice || '1'}\r`)
-          await new Promise<void>((r) => setTimeout(r, 2000))
-          // 上传前命令（如 sudo -i，最后一条 cd 到上传目录）
-          if (opts.preCommand.trim()) {
-            window.bastion.writeSession(sessionId, opts.preCommand.replace(/\r\n/g, '\n') + '\r')
-            await new Promise<void>((r) => setTimeout(r, 1500))
-          }
-          // 上传文件（rz 传到远程当前目录，前置命令里已 cd 过去）
-          if (opts.uploads.length > 0) {
-            await window.bastion.sendFiles(sessionId, opts.uploads, 'skip')
-          }
-          // 执行脚本
-          if (opts.script.trim()) {
-            window.bastion.writeSession(sessionId, opts.script.replace(/\r\n/g, '\n') + '\r')
-          }
-          ok++
-          mark('done')
-        } catch (err) {
-          failed++
-          mark('error')
-          toast('error', `${host} 部署失败: ${err instanceof Error ? err.message : String(err)}`)
-        }
-        await new Promise<void>((r) => setTimeout(r, 400))
-      }
-      if (firstSessionIds.length > 0) useTabsStore.getState().setActiveTab(firstSessionIds[0])
-      toast(ok > 0 ? 'success' : 'error', `部署完成：成功 ${ok} 台，失败 ${failed} 台`)
-      // 保留进度面板几秒后再收起
-      setTimeout(() => setDeployProgress(null), 8000)
-    },
-    [toast, autoSelectInMenu]
-  )
-
-  // ---- 批量执行：逐个执行勾选的任务（在当前部署页绑定的连接上）----
-  const runBatchExecute = useCallback(
-    async (conn: ConnectionInfo, tasks: DeployTask[]) => {
-      for (const task of tasks) {
-        toast('info', `开始执行「${task.name || '未命名'}」`)
-        await runDeploy(conn, {
-          taskName: task.name || '未命名',
-          hosts: task.hosts,
-          uploads: task.uploads ?? [],
-          preCommand: task.preCommand ?? '',
-          script: task.script,
-          userChoice: task.userChoice ?? '1'
-        })
-      }
-    },
-    [runDeploy, toast]
-  )
-
   // ---- 诊断 / 断开 ----
   const runDiagnoseFor = useCallback(
     async (connectionId: string) => {
@@ -624,6 +577,26 @@ export default function App() {
   // 底部状态条派生数据
   const activeConn = activeTab ? (connections.find((c) => c.id === activeTab.connectionId) ?? null) : null
   const activeSize = activeTab ? (termSizes[activeTab.sessionId] ?? null) : null
+  /** 当前活动会话的档案名（新建部署任务默认档案 / 性能监控条用） */
+  const activeProfileName = activeConn?.profile?.name ?? null
+  /** 当前活动会话是否开启只读锁 */
+  const readOnlyActive = activeTabId ? !!readOnlyIds[activeTabId] : false
+  const toggleReadOnly = useCallback(() => {
+    const sid = useTabsStore.getState().activeTabId
+    if (!sid) {
+      toast('info', '当前没有活动会话')
+      return
+    }
+    const was = !!useReadOnlyStore.getState().ids[sid]
+    useReadOnlyStore.getState().toggle(sid)
+    if (was) {
+      toast('info', '已关闭只读锁：当前会话恢复正常键盘输入')
+      // 关闭后把焦点还给终端，直接敲命令即可
+      getTerminalManager().focus(sid)
+    } else {
+      toast('info', '已开启只读锁：当前会话的人工键盘输入被拦截（MFA / 上传 / AI 不受影响）')
+    }
+  }, [toast])
 
   return (
     <div className="app">
@@ -636,6 +609,34 @@ export default function App() {
         </div>
 
         <div className="sidebar-tools">
+          <button
+            className="sidebar-tool-btn deploy-entry"
+            title="部署任务：共享任务 / 多阶段 / 批量执行 / 进度与报告（与 VS Code 扩展共用）"
+            onClick={() => setShowDeploy({ presetProfile: activeProfileName ?? undefined })}
+          >
+            🚀 部署
+          </button>
+          <button
+            className="sidebar-tool-btn"
+            title="最近部署报告：查看失败主机 / 重跑这台"
+            onClick={() => setShowReport(true)}
+          >
+            📄 报告
+          </button>
+          <button
+            className="sidebar-tool-btn"
+            title="导入 ~/.ssh/config 里的 Host 为连接档案（只读解析、预览多选）"
+            onClick={() => setShowSshImport(true)}
+          >
+            📥 导入 SSH
+          </button>
+          <button
+            className="sidebar-tool-btn"
+            title="传输历史：上传 / 下载记录（SFTP / rz / sz，与扩展共用）"
+            onClick={() => setShowTransferHistory(true)}
+          >
+            📜 传输
+          </button>
           <button className="sidebar-tool-btn" title="管理快捷命令" onClick={() => setShowQcManager(true)}>
             ⚙ 命令
           </button>
@@ -648,19 +649,20 @@ export default function App() {
           <button className="sidebar-tool-btn" title="目录同步（rsync 块级增量）" onClick={() => setShowSync(true)}>
             ⇅ 同步
           </button>
-        </div>
           <button
             className="sidebar-tool-btn"
             title="会话组：多条会话共用一个 MCP 端点（beta）"
             onClick={() => setShowCliGroup(true)}
           >
             🗂 组
-          </button>          <button className="sidebar-tool-btn" title="AI 访问：权限与绑定（与扩展共用绑定文件）" onClick={() => void openAiAccess()}>
+          </button>
+          <button className="sidebar-tool-btn" title="AI 访问：权限与绑定（与扩展共用绑定文件）" onClick={() => void openAiAccess()}>
             🤖 AI
           </button>
           <button className="sidebar-tool-btn" title="凭据：本机存了哪些密码 / 私钥口令（与扩展共用清单）" onClick={() => setShowCredentials(true)}>
             🔑 凭据
           </button>
+        </div>
 
         {quickCommands.length > 0 && (
           <div className="qc-column">
@@ -677,10 +679,19 @@ export default function App() {
           {profiles.length === 0 && <li className="muted">暂无档案，点「新建连接」创建</li>}
           {profiles.map((p) => (
             <li key={p.id} className="profile-item">
-              <div className="profile-main" onClick={() => setShowConnect({ open: true, preset: p })} title="点击连接 / 编辑">
+              <div className="profile-main" onClick={() => setShowConnect({ open: true, preset: p })} title="点击连接 / 编辑档案（含代理、SSH agent）">
                 <div className="profile-name">
                   {p.name}
                   {p.hasStoredPassword && <span title="已在本机加密保存密码"> 🔒</span>}
+                  {p.proxy && (
+                    <span
+                      className="profile-proxy"
+                      title={`本地代理：${p.proxy === 'direct' ? '强制直连（忽略全局代理）' : p.proxy} · 点击档案可编辑`}
+                    >
+                      {' '}
+                      🌐
+                    </span>
+                  )}
                 </div>
                 <div className="profile-sub">
                   {p.username}@{p.host}:{p.port}
@@ -733,7 +744,11 @@ export default function App() {
                       <button className="mini-btn" title="批量连接：粘贴 IP 列表，一次性开多个会话" onClick={() => setBatchTarget(c)}>
                         批量
                       </button>
-                      <button className="mini-btn" title="批量部署：上传文件 + 执行脚本" onClick={() => setDeployTarget(c)}>
+                      <button
+                        className="mini-btn"
+                        title="部署任务：打开共享部署任务页（该连接档案作为新建任务的默认档案）"
+                        onClick={() => setShowDeploy({ presetProfile: c.profile?.name })}
+                      >
                         部署
                       </button>
                       <button className="mini-btn" onClick={() => void runDiagnoseFor(c.id)}>
@@ -814,6 +829,19 @@ export default function App() {
             >
               📡 广播 {broadcastMaster ? '开' : '关'}
             </button>
+            {activeTabId && (
+              <button
+                className={`mini-btn readonly-toggle ${readOnlyActive ? 'on' : ''}`}
+                title={
+                  readOnlyActive
+                    ? '当前会话只读锁已开启：人工键盘输入被拦截（MFA / 上传 / AI 不受影响）；再点关闭'
+                    : '只读锁：开启后拦截当前会话的人工键盘输入（键盘 / 粘贴 / 群发）；MFA、上传、AI 不受影响'
+                }
+                onClick={toggleReadOnly}
+              >
+                {readOnlyActive ? '🔒 只读 开' : '🔓 只读 关'}
+              </button>
+            )}
             <button
               className="mini-btn"
               title="强制刷新所有终端尺寸（分屏后若画面被压缩/错位，点此恢复）"
@@ -852,6 +880,11 @@ export default function App() {
             )}
           </span>
         </div>
+
+        <MonitorBar
+          enabled={!!activeTab && !activeTab.closed && cliShellProfiles === null}
+          profileName={activeTab ? activeProfileName : null}
+        />
 
         <div className="terminals">
           <SplitPane
@@ -904,6 +937,11 @@ export default function App() {
                 <span className="sb-title" title={activeTab.title}>
                   {activeTab.title}
                 </span>
+                {readOnlyActive && (
+                  <span className="sb-readonly" title="只读锁已开启：人工键盘输入被拦截">
+                    🔒 只读
+                  </span>
+                )}
                 {activeTab.closed && <span className="sb-closed">⛔ 已断开 · 画面冻结</span>}
               </>
             ) : (
@@ -943,6 +981,7 @@ export default function App() {
             reopenForRef.current = null
             void connect(p, opts, reopenFor)
           }}
+          onSaveProfile={saveProfileOnly}
         />
       )}
 
@@ -1008,18 +1047,38 @@ export default function App() {
         />
       )}
 
-      {deployTarget && (
-        <DeployDialog
-          profileId={deployTarget.profile?.id ?? ''}
-          connectionLabel={deployTarget.profile?.name ?? `${deployTarget.username}@${deployTarget.host}`}
-          onExecute={(opts) => {
-            const conn = deployTarget
-            setDeployTarget(null)
-            void runDeploy(conn, opts)
-          }}
-          onBatchExecute={(tasks) => void runBatchExecute(deployTarget, tasks)}
-          onClose={() => setDeployTarget(null)}
+      {showSshImport && (
+        <SshConfigImportDialog
+          profiles={profiles}
+          onClose={() => setShowSshImport(false)}
           onToast={toast}
+        />
+      )}
+
+      {showTransferHistory && (
+        <TransferHistoryDialog onClose={() => setShowTransferHistory(false)} onToast={toast} />
+      )}
+
+      {showDeploy && (
+        <DeployPage
+          profiles={profiles}
+          presetProfile={showDeploy.presetProfile}
+          onClose={() => setShowDeploy(null)}
+          onOpenReport={() => setShowReport(true)}
+          onToast={toast}
+          refreshTick={deployRefreshTick}
+        />
+      )}
+
+      {showReport && (
+        <DeployReportDialog
+          onClose={() => {
+            setShowReport(false)
+            // 报告关闭后让部署页刷新列表/最近报告（重跑可能更新了报告与运行状态）
+            setDeployRefreshTick((t) => t + 1)
+          }}
+          onToast={toast}
+          onReportUpdated={() => setDeployRefreshTick((t) => t + 1)}
         />
       )}
 
@@ -1064,25 +1123,6 @@ export default function App() {
         </div>
       )}
 
-      {deployProgress && (
-        <div className="deploy-progress-panel">
-          <div className="deploy-progress-head">
-            <span className="deploy-progress-title">🚀 {deployProgress.taskName}</span>
-            <button className="icon-btn" title="收起" onClick={() => setDeployProgress(null)}>✕</button>
-          </div>
-          <ul className="deploy-progress-list">
-            {deployProgress.hosts.map((h) => (
-              <li key={h.host} className={`deploy-progress-item ${h.status}`}>
-                <span className="deploy-progress-icon">
-                  {h.status === 'done' ? '✓' : h.status === 'running' ? '⟳' : h.status === 'error' ? '✗' : '⏳'}
-                </span>
-                <span className="deploy-progress-host">{h.host}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
       <div className="toasts">
         {toasts.map((t) => (
           <div key={t.id} className={`toast ${t.kind}`}>
@@ -1119,10 +1159,10 @@ export default function App() {
                   setCliShellUrl(j.url)
                   setCliShellProfiles([name])
                 } else {
-                  alert(`启动失败：${j.error ?? '未知原因'}`)
+                  toast('error', `启动失败：${j.error ?? '未知原因'}`)
                 }
               })
-              .catch((e: unknown) => alert(`启动失败：${e instanceof Error ? e.message : String(e)}`))
+              .catch((e: unknown) => toast('error', `启动失败：${errText(e)}`))
           }}
         />
       ) : null}
@@ -1144,10 +1184,10 @@ export default function App() {
                   setCliShellUrl(j.url)
                   setCliShellProfiles(picked.map((p) => p.name))
                 } else {
-                  alert(`会话组启动失败：${j.error ?? '未知原因'}`)
+                  toast('error', `会话组启动失败：${j.error ?? '未知原因'}`)
                 }
               })
-              .catch((e: unknown) => alert(`会话组启动失败：${e instanceof Error ? e.message : String(e)}`))
+              .catch((e: unknown) => toast('error', `会话组启动失败：${errText(e)}`))
           }}
         />
       ) : null}

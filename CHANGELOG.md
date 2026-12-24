@@ -1,5 +1,82 @@
 # BastionShell 桌面版更新记录
 
+## 0.9.8（2026-12-24）—— 全量对齐 VS Code 扩展 0.4.22 / 0.4.23
+
+> 版本号直接从 0.9.3 跳到 0.9.8（0.9.4–0.9.7 未发布）：这一版把 0.9.3 之后所有改动
+> （薄壳化/统一核心、凭据与先验本人、代理/agent、部署/报告/导入/历史/只读/监控/调试）
+> 和**发行打包**一次收齐；目标就是「桌面版不再落后于扩展」。
+
+### 架构：Go 壳 + 同一份 core（0.9.3 之后一直在做，0.9.8 收口）
+
+- 终端 / 会话 / 执行 / 文件传输 / 端口转发 / MCP / **部署执行与报告** / 传输历史 / 监控采样
+  全部由**扩展仓库的 CLI 宿主**（`src/cli` + `src/core` + `src/engine`）提供；`BastionShell.exe`
+  只管窗口、WebView2、DPAPI、系统文件对话框、共享配置读写、拉起并守护 core。
+- 发行包**内置 `bastion-cli/`**（从 `bastion-vscode` 的 `v0.4.23` 构建；CI 自动拉取构建，
+  脚本 `scripts/build-desktop-dist-wsl.sh` 本地也能出包）。GitHub Release 同时上传
+  `BastionShell-v0.9.8-windows-amd64.exe` 与 `BastionShell-v0.9.8-win-x64.zip`（zip 含 exe + bastion-cli + README-给使用者 + CHANGELOG）。
+
+### 修复：`--proxy` 撞名导致桌面 UI 会话连不上（0.4.13 起的回归）
+
+- 0.4.13 给所有 CLI 命令加「本地 SSH 代理 `--proxy`」后，桌面薄壳仍用 `ui --proxy http://127.0.0.1:18091`
+  传 Go 壳反向代理地址 → core 把 Go 壳端口当成 SSH 代理，桌面 UI 开的所有会话都去 Go 壳端口做 CONNECT（HTTP 502）。
+- 0.9.8 / 扩展 0.4.23：**`--proxy` 统一为本地 SSH 代理**（`ui` 也生效）；Go 壳反向代理地址改 **`--shell-base`**
+  （`shell_cli.go` 已改）。`serve` 参数解析也不再会把 `--proxy`/`--host-key`/`--known-hosts` 的值当档案名。
+
+### 新增 / 对齐的能力
+
+- **部署任务（与扩展共用同一批）**：任务放 `~/.bastionshell/deploy-tasks/`（旧桌面 localStorage 任务首次打开部署页自动迁移）；
+  支持 `stages` 多阶段 / 跨档案（先 A 档案做一段、成功后再去 B 档案）/ 引用另一个任务（`{task:"..."}`，禁止循环）；
+  阶段失败默认拦后续（`continueOnError: true` 才继续）；失败判定含**命令退出码非 0 / 没等到结束标记 / 上传失败**；
+  同一 (档案, 主机) 跨阶段复用会话；停止 = 跑完当前这台；高危命令确认。
+- **部署页重写**：任务列表（配置错误 ⚠️）、新建/编辑（JSON 编辑 + 校验 + 选本地文件插入阶段 `uploads`）、删除、
+  运行/批量、进度（阶段/主机/done）、停止、失败自动打开报告；报告与扩展同款（`阶段 → 主机 → 步骤`、输出/退出码/未执行原因），
+  「重跑这台」按该主机出现的阶段重跑；报告落 `~/.bastionshell/deploy-reports/`（扩展也看同一份，`last.json` 同步）。
+- **连接**：档案级**代理**（`socks5://` / `http://` / `direct` 强制直连；`BASTIONSHELL_PROXY` 全局覆盖），桌面 UI 会话生效；
+  **SSH agent**（key 认证私钥路径留空或填 `.pub` → 走 1Password/OpenSSH/Pageant）；
+  **连接调试**（环境变量 `BASTIONSHELL_DEBUG=1|2|3|v|vv|vvv`，日志落 `%APPDATA%\bastionshell\bastionshell.log`）。
+- **`~/.ssh/config` 导入**：预览多选、同名默认不勾、可覆盖、ProxyJump/ProxyCommand 跳过并说明，批量写共享档案。
+- **传输历史**：桌面「传输历史」弹窗（SFTP/rz/sz、方向、大小、耗时、成败原因、档案/远端路径；刷新/清空）；
+  WS 上传/下载、CLI push/pull/read/write 都记进共享 `transferHistory.jsonc`。
+- **只读锁**：会话工具栏一键只读（只拦人工键盘；MFA/上传/AI 不受影响），醒目标识。
+- **性能监控条**：会话区小条（仅直连 Linux）：CPU%/内存%/网络；阈值黄/红；不支持/失败自动隐藏。
+- **凭据**（0.9.3 之后补齐、0.9.8 正式发布）：🔑 凭据弹窗（密码/私钥口令存没存、哪边存、何时存；设置/替换/查看/删除/清孤儿）；
+  查看/修改前先验本人（Windows Hello → 系统密码对话框 → 本地 PIN，与扩展共用 `vault-lock.json`）；
+  删/改名档案时按身份迁移或清理 DPAPI 密码。
+- **AI / MCP**：15 个工具（新增 `bastion_read` 原样读远端文件、`bastion_write` 内容走传输通道写文件 + sha256/chmod）；
+  与扩展同一份实现、同一份 `mcp.json` 约定；端口冲突自动退让。
+- **AI 新建连接**（`bastion_connect`）：密码经 stdin（DPAPI 现取）交给 core；支持密码/密钥/agent 档案。
+- **前端**：新增部署页/报告弹窗/任务编辑器/导入/历史/监控条/只读/确认弹窗；旧 `DeployDialog` 移除；`global.d.ts` 补 `window.bastion` 类型。
+
+### 打包 / 工程
+
+- 桌面版本三处同步：`version.go`、`wails.json`、`frontend/package.json`（+ lock 顶层），新增 `version_test.go` 校验。
+- `scripts/build-desktop-dist-wsl.sh`：WSL 一键构建扩展 CLI + 桌面前端 + exe + zip（支持 `--skip-cli` 快速重打、`--with-tests` 等）；
+  `scripts/smoke-release-zip.ps1`：洁净目录解压→临时共享/HOME→headless 起 exe→确认用包内 `bastion-cli`、core/Go 壳响应正常→清理；
+  `scripts/README.md` 写清用法/CI/发布顺序。
+- `.github/workflows/build.yml`：CI 拉取可配置 ref（`extension_ref`/`EXTENSION_REF`，默认 `v0.4.23`）的扩展构建 `bastion-cli` → 组装 zip → 洁净冒烟 → artifact；Release 同时附 exe + zip。
+- **发布顺序**：先推扩展 `v0.4.23` tag，再推桌面 `v0.9.8` tag。
+- 构建环境：Debian WSL（Go 1.27.3 / wails / Node 22.23.4 / gcc-mingw-w64）；`go test ./...`、`go vet ./...` 全绿。
+
+### 验证（2026-12-24，本地 WSL 测试台 + headless）
+
+- Go：`go vet ./...` 0 错；`go test -count=1 ./...` 全绿（含新增 profile proxy/agent、serve/ui 参数、调试级别映射、版本一致等 13 条）。
+- 前端：`npx tsc --noEmit` **0 错**（原有 96 条历史类型错误清零）；`npm test` 25/25；`npm run build` 通过（`dist/index.html` 2.13 kB、CSS 45.49 kB、JS 666.51 kB）。
+- headless Edge（CDP，真实构建产物 + mock shim，真实计时）**53/53**：
+  - 主流程 38/38：侧栏入口 → 部署页（列表/阶段/错误/旧 localStorage 迁移/最近报告）→ 新建/编辑（模板/插入 uploads 保留注释/保存/校验）→ 报告 iframe srcDoc 渲染 → **报告内脚本 postMessage → 「重跑主机」确认 → deployRerun → 轮询 → 报告刷新** → 无报告空态 → SSH 导入（已存在默认不勾/跳过原因/写 profile 字段）→ 传输历史（列表/失败原因/清空）。
+  - 会话 15/15：监控条（CPU/内存/网络、阈值、非直连占位）→ 只读锁（开关/键盘拦截/按会话隔离/标识清理）。
+- 真实 `shim.js` + 真实 CLI `ui`（WSL 临时共享目录，测试档案指向 `127.0.0.1:1`，无真实连接）：task CRUD/plan errors/needConfirm 形状/finished 形状/报告 desktop html/rerun/stop/ssh-config/transfer/monitor 契约联调通过；`T3` 的 `lastReport` 修复已包含在最终 CLI 构建。
+- 发布包：`scripts/build-desktop-dist-wsl.sh` 全量构建成功 → `dist/BastionShell-0.9.8-win-x64/` + zip；`scripts/smoke-release-zip.ps1` 洁净冒烟通过（解压→临时共享/HOME/端口→headless 起 exe→确认用包内 `bastion-cli`、core `/api/profiles`、Go 壳 endpoint 正常→0 残留进程/端口）。
+- 配套扩展 `bastion-vscode` 0.4.23：`npm test` 1172/1150/0 fail/22 skipped；部署引擎 e2e 70/70、zmodem 上传 14/14、扩展部署 e2e 64/64、deploy API 冒烟 21/21、杂项/控制报文 11/11（均用本地 WSL sshd 测试台 `127.0.0.1:2222` / `bastiontest` / key-only；`66.85.92.49` 当天网络不通）。
+- **未做（如实说明）**：没有人工目视最终 exe 的窗口/布局（界面逻辑用 headless DOM + 真实 core 契约验证；用户按 README-给使用者 的验收路径走一遍即可）；真实堡垒机环境仍不可用（菜单自动走只单测）。
+
+### 已知限制
+
+- **rsync 目录同步**仍不含（扩展侧也是实验性未完成；桌面入口保持明确提示）。
+- 部署的**堡垒机菜单自动走**与扩展共用 `menuHints.jsonc` 与核心纯函数，但桌面 0.9.8 只用假屏幕单测覆盖，
+  **没有真实堡垒机环境做 e2e**（真实测试台是直连 sshd）；某家菜单认不出来时按扩展 README 在 `menuHints.jsonc` 加提示语。
+- 桌面版仍需系统 **Node ≥ 22**（内置 `bastion-cli/`，但不含 Node 运行时）。
+- VS Code 外壳专属（多窗口 MCP 主导、选中发给 AI、命令面板/设置形态）不照搬。
+
 ## 0.9.3（2026-11-23）
 
 这一版**界面没动**，改的是后端与打包：桌面窗口里的 React 界面和以前一样，新增能力都是"背后的"。

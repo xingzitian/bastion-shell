@@ -30,6 +30,10 @@ type Profile struct {
 	AuthMethod string `json:"authMethod,omitempty"`
 	// PrivateKeyPath 私钥文件路径（仅 authMethod=key）
 	PrivateKeyPath string `json:"privateKeyPath,omitempty"`
+	// Proxy 这个档案走的本地 SSH 代理（socks5://127.0.0.1:7890 / http://...）。
+	// 空 = 跟随全局设置（桌面 BASTIONSHELL_PROXY / CLI --proxy）或直连；
+	// 写 "direct" = 强制直连、无视全局代理。0.4.23 起与扩展侧同一字段（共享文件）。
+	Proxy string `json:"proxy,omitempty"`
 	// Mode direct=直接 SSH（进 shell）/ bastion=堡垒机（登录后过菜单选机）。
 	// 桌面版目前不区分这两者（都是"连上之后你自己敲 IP"），但**字段要原样保留**，
 	// 免得扩展里设成 direct 的档案被桌面版一次保存就改回 bastion。
@@ -64,6 +68,7 @@ const profilesHeader = "// =====================================================
 	"//   username       登录用户名\n" +
 	"//   authMethod     认证方式：password=密码 / key=私钥\n" +
 	"//   privateKeyPath 私钥文件路径（仅 authMethod=key 时需要，可省略）\n" +
+	"//   proxy          本档案走的本地代理（socks5://127.0.0.1:7890 / http://...）；不写就用全局设置或直连；direct = 强制直连\n" +
 	"//   mode           连接模式：direct=直接 SSH；bastion=堡垒机（登录后过菜单选机）\n" +
 	"// ------------------------------------------------------------\n" +
 	"// 这个文件归**两个客户端共用**：在这一份里加档案，桌面版和 VS Code 扩展都会看到。\n" +
@@ -215,6 +220,7 @@ func profileFromEntry(e map[string]any) Profile {
 		Username:       str("username"),
 		AuthMethod:     str("authMethod"),
 		PrivateKeyPath: str("privateKeyPath"),
+		Proxy:          str("proxy"),
 		Mode:           str("mode"),
 	}
 	if p.Port == 0 {
@@ -232,7 +238,27 @@ func profileFromEntry(e map[string]any) Profile {
 // upsert 新增或更新一个档案。
 //
 // 更新时**只改我们认识的字段**，entry 里其它键（扩展侧写的）原样留着。
+// proxy：p.Proxy 非空才写；空 = 保留旧值（要显式清空用 upsertWith 传空串指针，路由层就是这么做的）。
 func (s *profileStore) upsert(p Profile) error {
+	var proxySet *string
+	if strings.TrimSpace(p.Proxy) != "" {
+		v := p.Proxy
+		proxySet = &v
+	}
+	return s.upsertWith(p, proxySet)
+}
+
+// upsertWith 新增或更新一个档案。
+//
+// proxySet 用来区分「请求里没带 proxy 字段」与「显式传了空串」：
+//   - nil：没带 → 保留旧值（老客户端 / ssh-config 覆盖导入时，不把已有代理悄悄抹掉）；
+//   - 非 nil：显式给了 → 去空白后非空则写入，空串则**清空**（回到跟随全局/直连）。
+//
+// authMethod / privateKeyPath 仍按「整份档案覆盖」：
+//   - authMethod=password 一律清掉 privateKeyPath；
+//   - authMethod=key 且 privateKeyPath 为空 = 走系统 SSH agent，**必须清掉旧路径**
+//     （否则从「指定私钥」改成 agent 后旧路径还留着，会继续按私钥认证）。
+func (s *profileStore) upsertWith(p Profile, proxySet *string) error {
 	name := strings.TrimSpace(p.Name)
 	if name == "" {
 		return fmt.Errorf("档案名不能为空")
@@ -248,15 +274,27 @@ func (s *profileStore) upsert(p Profile) error {
 	if p.Port == 0 {
 		fields["port"] = 22
 	}
+	// 需要从已有 entry 上删掉的键（新 entry 本来就没有，删了也无害）。
+	var deleteKeys []string
+	clearProxy := false
+	if proxySet != nil {
+		if v := strings.TrimSpace(*proxySet); v != "" {
+			fields["proxy"] = v
+		} else {
+			clearProxy = true
+		}
+	}
 	if strings.TrimSpace(p.AuthMethod) == "key" {
 		fields["authMethod"] = "key"
 		if k := strings.TrimSpace(p.PrivateKeyPath); k != "" {
 			fields["privateKeyPath"] = k
+		} else {
+			deleteKeys = append(deleteKeys, "privateKeyPath")
 		}
 	} else {
 		fields["authMethod"] = "password"
 		// 从 key 改回 password 时要把私钥路径清掉，否则残留一个不生效的路径
-		delete2(s.entries, name, "privateKeyPath")
+		deleteKeys = append(deleteKeys, "privateKeyPath")
 	}
 	if m := strings.TrimSpace(p.Mode); m == "direct" || m == "bastion" {
 		fields["mode"] = m
@@ -265,6 +303,12 @@ func (s *profileStore) upsert(p Profile) error {
 		if n, _ := s.entries[i]["name"].(string); n == name {
 			for k, v := range fields {
 				s.entries[i][k] = v
+			}
+			for _, k := range deleteKeys {
+				delete(s.entries[i], k)
+			}
+			if clearProxy {
+				delete(s.entries[i], "proxy")
 			}
 			return s.saveLocked()
 		}
@@ -275,16 +319,6 @@ func (s *profileStore) upsert(p Profile) error {
 	}
 	s.entries = append(s.entries, entry)
 	return s.saveLocked()
-}
-
-// delete2 删掉某个 entry 里的一个键（上面 upsert 里改认证方式时用）
-func delete2(entries []map[string]any, name, key string) {
-	for _, e := range entries {
-		if n, _ := e["name"].(string); n == name {
-			delete(e, key)
-			return
-		}
-	}
 }
 
 func (s *profileStore) remove(name string) error {
@@ -443,6 +477,20 @@ func registerForwardRoutes(mux *http.ServeMux, store *forwardStore) {
 	})
 }
 
+// profileSaveInput 是 POST /api/profiles 的请求体。
+//
+// 为什么要单独包一层 Proxy *string：Go 的 string 分不清「请求里没带 proxy 字段」和
+// 「显式传了空串」——
+//   - 没带（nil）：保留旧值（老界面 / ssh-config 覆盖导入时不抹掉已有代理）；
+//   - 带空串：显式清空（回到跟随全局代理/直连）；
+//   - 带值：写入（socks5://… / http://… / direct）。
+//
+// 其余字段仍来自内嵌的 Profile，解码规则与以前一致（外层 Proxy 覆盖内层同名字段）。
+type profileSaveInput struct {
+	Profile
+	Proxy *string `json:"proxy"`
+}
+
 // registerProfileRoutes 挂档案 REST API（GET 列表 / POST 保存 / DELETE 删除）
 func registerProfileRoutes(mux *http.ServeMux, store *profileStore) {
 	store.load()
@@ -456,16 +504,17 @@ func registerProfileRoutes(mux *http.ServeMux, store *profileStore) {
 		case http.MethodGet:
 			writeJSON(w, http.StatusOK, store.snapshot())
 		case http.MethodPost:
-			var p Profile
-			if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			var in profileSaveInput
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json"})
 				return
 			}
+			p := in.Profile
 			if p.Name == "" || p.Host == "" {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name/host required"})
 				return
 			}
-			if err := store.upsert(p); err != nil {
+			if err := store.upsertWith(p, in.Proxy); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "save failed"})
 				return
 			}

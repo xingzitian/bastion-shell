@@ -1,6 +1,23 @@
 name: Build
 
-# 云编译：在 GitHub 的 Windows runner 上出包，本地不用装 WSL/Go/Node 也能拿到最新 exe。
+# 云编译：在 GitHub 的 Windows runner 上出包，本地不用装 WSL/Go/Node 也能拿到最新 exe + 便携整包。
+#
+# 产物：
+#   - artifact `BastionShell-windows-amd64`：BastionShell.exe（旧行为不变）
+#   - artifact `BastionShell-win-x64`：BastionShell-<ver>-win-x64.zip
+#       顶层目录 BastionShell-<ver>-win-x64/，含：
+#         BastionShell.exe / bastion-cli/ / README-给使用者.md / CHANGELOG.md
+#   - Release 资产（打 v* tag 或手动填 tag 补发时）：
+#         BastionShell-v<tag>-windows-amd64.exe   （旧命名习惯，保持兼容）
+#         BastionShell-v<tag>-win-x64.zip         （便携整包；由构建产物 zip 改名）
+#
+# 便携 CLI（bastion-cli/）来自扩展仓库：
+#   checkout `xingzitian/bastion-vscode` 到子目录 ext-src（ref 可配）→
+#   `npm ci && npm run compile && node tools/make-portable-cli.mjs <stage>/bastion-cli`
+#   扩展 ref 优先级：workflow_dispatch input `extension_ref` → 仓库 variable `EXTENSION_REF` → 默认 `v0.4.23`。
+#   ⚠️ 发布顺序：先把扩展 v0.4.23 tag 推到远端，再打桌面 v0.9.8 tag；否则本 workflow checkout 不到扩展 ref。
+#
+# 本地等价构建（WSL）：`bash scripts/build-desktop-dist-wsl.sh`（见 scripts/README.md）。
 on:
   push:
     branches: [main]
@@ -10,6 +27,10 @@ on:
     inputs:
       tag:
         description: '为已有的 tag 补发 Release（留空则只构建；填了会把这个 tag 的 Release 建出来）'
+        required: false
+        default: ''
+      extension_ref:
+        description: '扩展仓库 bastion-vscode 的 ref（tag/branch/commit）；留空用仓库 variable EXTENSION_REF，再缺省 v0.4.23'
         required: false
         default: ''
 
@@ -39,6 +60,37 @@ jobs:
             choco install mingw -y --no-progress
           }
           gcc --version
+
+      - name: 计算发布名并校验版本一致
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $m = Select-String -Path version.go -Pattern '^const version = "([^"]+)"'
+          if (-not $m) { throw "没能从 version.go 解析 const version" }
+          $ver = $m.Matches[0].Groups[1].Value
+          $wails = (Get-Content wails.json -Raw | ConvertFrom-Json).Info.productVersion
+          $pkg = (Get-Content frontend\package.json -Raw | ConvertFrom-Json).version
+          Write-Host "version.go=$ver  wails.json=$wails  frontend/package.json=$pkg"
+          if ($ver -ne $wails -or $ver -ne $pkg) {
+            throw "版本不一致：version.go=$ver wails.json=$wails frontend/package.json=$pkg（三处必须一致）"
+          }
+          "RELEASE_VERSION=$ver" >> $env:GITHUB_ENV
+          "RELEASE_NAME=BastionShell-$ver-win-x64" >> $env:GITHUB_ENV
+          Write-Host "发布名：BastionShell-$ver-win-x64"
+
+      # 扩展 ref 优先级：workflow_dispatch input `extension_ref` → 仓库 variable `EXTENSION_REF` → 默认 v0.4.23。
+      # 用 github.event.inputs（push 事件下为 null）而不是 inputs 上下文，保证 push/tag 触发也能求值。
+      - name: 决定扩展 ref
+        shell: pwsh
+        env:
+          INPUT_EXTENSION_REF: ${{ github.event.inputs.extension_ref }}
+          VAR_EXTENSION_REF: ${{ vars.EXTENSION_REF }}
+        run: |
+          $ref = "$env:INPUT_EXTENSION_REF".Trim()
+          if (-not $ref) { $ref = "$env:VAR_EXTENSION_REF".Trim() }
+          if (-not $ref) { $ref = 'v0.4.23' }
+          "EXTENSION_REF=$ref" >> $env:GITHUB_ENV
+          Write-Host "扩展 ref：$ref"
 
       # ⚠️ 必须先构建前端：main.go 有 `//go:embed all:frontend/dist`，
       # 而 frontend/dist 不入库 —— 少了它连 `go vet` 都会报
@@ -72,7 +124,7 @@ jobs:
           $wails = Join-Path (go env GOPATH) 'bin\wails.exe'
           & $wails build -s -platform windows/amd64 -trimpath -ldflags "-s -w"
 
-      - name: 校验产物
+      - name: 校验 exe 产物
         shell: pwsh
         run: |
           $exe = Get-Item build\bin\BastionShell.exe
@@ -80,14 +132,143 @@ jobs:
           if ($exe.Length -lt 5MB) { throw "产物只有 $([math]::Round($exe.Length/1MB,1)) MB，构建可疑" }
           Write-Host "✅ 产物正常：$([math]::Round($exe.Length/1MB,1)) MB"
 
-      - name: 上传产物
+      # 扩展仓库是公共仓库，checkout 到子目录（不污染桌面工作区；此时 go 构建/测试已完成）。
+      # ref 优先级：workflow_dispatch input → 仓库 variable EXTENSION_REF → 默认 v0.4.23。
+      - name: 拉取扩展仓库（构建便携 CLI 用）
+        uses: actions/checkout@v4
+        with:
+          repository: xingzitian/bastion-vscode
+          ref: ${{ env.EXTENSION_REF }}
+          path: ext-src
+          persist-credentials: false
+
+      # 便携 CLI：npm pack → 解到 <stage>/bastion-cli → npm install --omit=dev → 跑一次 list 自检。
+      # 注意：不用 `npm run package`（它会清 out/）；make-portable-cli.mjs 已处理 Windows 路径空格/tar 问题。
+      - name: 构建便携 CLI（bastion-cli）
+        shell: pwsh
+        working-directory: ext-src
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "扩展 ref：$env:EXTENSION_REF"
+          $stage = Join-Path $env:GITHUB_WORKSPACE "build\dist\$env:RELEASE_NAME"
+          $cliDir = Join-Path $stage 'bastion-cli'
+          # make-portable-cli.mjs 最后会从临时目录跑一次 `list` 自检；用隔离的共享目录，不读真实 ~/.bastionshell。
+          # `list` 在没有档案时会 exit 1，所以放一条假档案（只读，不连接任何机器）。
+          $env:BASTIONSHELL_SHARED_DIR = Join-Path $env:RUNNER_TEMP 'bs-shared-smoke'
+          New-Item -ItemType Directory -Force -Path $env:BASTIONSHELL_SHARED_DIR | Out-Null
+          '[{"name":"smoke","host":"127.0.0.1","port":22,"username":"smoke","authMethod":"password","mode":"direct"}]' |
+            Set-Content -Path (Join-Path $env:BASTIONSHELL_SHARED_DIR 'profiles.jsonc') -Encoding utf8
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "npm ci 失败（扩展仓库）" }
+          npm run compile
+          if ($LASTEXITCODE -ne 0) { throw "npm run compile 失败（扩展仓库）" }
+          node tools/make-portable-cli.mjs $cliDir
+          if ($LASTEXITCODE -ne 0) { throw "tools/make-portable-cli.mjs 失败" }
+          if (-not (Test-Path (Join-Path $cliDir 'out\cli\main.js'))) { throw "CLI 产物缺失：$cliDir\out\cli\main.js" }
+          if (-not (Test-Path (Join-Path $cliDir 'package.json')))    { throw "CLI 产物缺失：$cliDir\package.json" }
+          Write-Host "✅ bastion-cli 就绪"
+
+      - name: 组装发布目录
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageRoot = Join-Path $env:GITHUB_WORKSPACE 'build\dist'
+          $stage = Join-Path $stageRoot $env:RELEASE_NAME
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          # exe（wails build 产物，保持原名 BastionShell.exe）
+          Copy-Item 'build\bin\BastionShell.exe' (Join-Path $stage 'BastionShell.exe') -Force
+
+          # README-给使用者.md：优先桌面根；没有则用 README.md 兜底并告警（发版前应补正式 0.9.8 版）
+          if (Test-Path 'README-给使用者.md') {
+            Copy-Item 'README-给使用者.md' (Join-Path $stage 'README-给使用者.md') -Force
+            Write-Host "README ← README-给使用者.md"
+          } elseif (Test-Path 'README.md') {
+            Copy-Item 'README.md' (Join-Path $stage 'README-给使用者.md') -Force
+            Write-Warning "没找到 README-给使用者.md，暂用 README.md 兜底（正式发版前请补 README-给使用者.md）"
+          } else {
+            throw "找不到 README-给使用者.md / README.md"
+          }
+
+          # CHANGELOG.md 取自桌面根
+          if (-not (Test-Path 'CHANGELOG.md')) { throw "找不到 CHANGELOG.md" }
+          Copy-Item 'CHANGELOG.md' (Join-Path $stage 'CHANGELOG.md') -Force
+
+          # 清理不该进包的残留（e2e 下载残留、tarball 等）
+          $cliDir = Join-Path $stage 'bastion-cli'
+          foreach ($junk in @('downloads', '.npm')) {
+            $p = Join-Path $cliDir $junk
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+          }
+          Get-ChildItem $cliDir -Filter '*.tgz' -ErrorAction SilentlyContinue | Remove-Item -Force
+
+          # 自检
+          $exe = Get-Item (Join-Path $stage 'BastionShell.exe')
+          if ($exe.Length -lt 5MB) { throw "BastionShell.exe 只有 $([math]::Round($exe.Length/1MB,1)) MB，构建可疑" }
+          foreach ($f in @('README-给使用者.md', 'CHANGELOG.md', 'bastion-cli\out\cli\main.js', 'bastion-cli\package.json')) {
+            if (-not (Test-Path (Join-Path $stage $f))) { throw "发布目录缺 $f" }
+          }
+          $cliMB = [math]::Round(((Get-ChildItem $cliDir -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
+          Write-Host "✅ 发布目录就绪：exe $([math]::Round($exe.Length/1MB,1)) MB，bastion-cli $cliMB MB"
+
+      - name: 打 zip 并校验
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageRoot = Join-Path $env:GITHUB_WORKSPACE 'build\dist'
+          $stage = Join-Path $stageRoot $env:RELEASE_NAME
+          $zip = Join-Path $stageRoot "$env:RELEASE_NAME.zip"
+          Remove-Item $zip -Force -ErrorAction SilentlyContinue
+          # Compress-Archive 传目录会把目录本身当顶层条目（解压出来就是 BastionShell-<ver>-win-x64/）
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $arc = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try { $names = @($arc.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }) } finally { $arc.Dispose() }
+          $must = @(
+            "$env:RELEASE_NAME/BastionShell.exe",
+            "$env:RELEASE_NAME/README-给使用者.md",
+            "$env:RELEASE_NAME/CHANGELOG.md",
+            "$env:RELEASE_NAME/bastion-cli/out/cli/main.js",
+            "$env:RELEASE_NAME/bastion-cli/package.json"
+          )
+          foreach ($m in $must) {
+            if ($names -notcontains $m) { throw "zip 缺条目：$m" }
+          }
+          if (-not ($names | Where-Object { $_ -like "$env:RELEASE_NAME/*" })) {
+            throw "zip 顶层目录不是 $env:RELEASE_NAME/"
+          }
+          $size = (Get-Item $zip).Length
+          if ($size -le 0 -or $size -gt 60MB) { throw "zip 大小异常：$([math]::Round($size/1MB,2)) MB（疑似把 node_modules 垃圾带进去了）" }
+          Write-Host "✅ zip 就绪：$([math]::Round($size/1MB,2)) MB，$($names.Count) 个条目，顶层目录 $env:RELEASE_NAME/"
+          Get-FileHash $zip -Algorithm SHA256 | Format-List
+          Get-FileHash (Join-Path $stage 'BastionShell.exe') -Algorithm SHA256 | Format-List
+
+      # 洁净环境冒烟：把 zip 解到临时目录、隔离 APPDATA/共享目录/端口，跑包内 CLI 并 headless 起 exe，
+      # 确认 exe 能从包内 bastion-cli 拉起 core、清理后无残留进程/端口（不读真实档案、不连任何机器）。
+      - name: 洁净环境冒烟（解压 zip + headless 起 exe）
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts\smoke-release-zip.ps1 `
+            -ZipPath "build\dist\$env:RELEASE_NAME.zip" `
+            -WorkDir (Join-Path $env:RUNNER_TEMP 'bs-release-check')
+          if ($LASTEXITCODE -ne 0) { throw "发布包洁净环境冒烟失败（exit=$LASTEXITCODE）" }
+
+      - name: 上传 exe 产物
         uses: actions/upload-artifact@v4
         with:
           name: BastionShell-windows-amd64
           path: build/bin/BastionShell.exe
           if-no-files-found: error
 
-  # 发布：把编好的 exe 挂到 GitHub Release 上 —— 用户直接下载就能用（免安装）。
+      - name: 上传便携 zip 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: BastionShell-win-x64
+          path: build/dist/*.zip
+          if-no-files-found: error
+
+  # 发布：把编好的 exe + 便携 zip 挂到 GitHub Release 上 —— 用户直接下载就能用（免安装）。
   # 触发方式两种：
   #   1) 推 v* tag（正常流程）
   #   2) 手动 Run workflow 并填 tag（补发历史版本）
@@ -109,7 +290,12 @@ jobs:
         with:
           name: BastionShell-windows-amd64
 
-      - name: 创建 Release 并附上 exe
+      - name: 取上一步编好的便携 zip
+        uses: actions/download-artifact@v4
+        with:
+          name: BastionShell-win-x64
+
+      - name: 创建 Release 并附上 exe 与 zip
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -122,17 +308,25 @@ jobs:
             exit 1
           fi
 
-          # 产物名带上版本，用户下载时一眼能分清是哪个版本
+          # 产物名带上版本，用户下载时一眼能分清是哪个版本：
+          #   BastionShell-v<tag>-windows-amd64.exe（旧命名习惯，保持兼容）
+          #   BastionShell-v<tag>-win-x64.zip（便携整包）
           mv BastionShell.exe "BastionShell-${tag}-windows-amd64.exe"
-          ls -lh ./*.exe
+          zip_src="$(ls BastionShell-*-win-x64.zip 2>/dev/null | head -n1 || true)"
+          if [ -z "$zip_src" ]; then
+            echo "::error::没找到便携 zip 产物（BastionShell-*-win-x64.zip）"
+            exit 1
+          fi
+          mv "$zip_src" "BastionShell-${tag}-win-x64.zip"
+          ls -lh ./*.exe ./*.zip
 
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "该 tag 已有 Release → 只覆盖上传产物"
-            gh release upload "$tag" ./*.exe --clobber
+            gh release upload "$tag" ./*.exe ./*.zip --clobber
           elif git cat-file -t "refs/tags/$tag" | grep -qx tag; then
             echo "用附注 tag 的说明当发布说明"
-            gh release create "$tag" ./*.exe --title "$tag" --notes-from-tag
+            gh release create "$tag" ./*.exe ./*.zip --title "$tag" --notes-from-tag
           else
             echo "轻量 tag，没有说明 → 用自动生成的提交记录"
-            gh release create "$tag" ./*.exe --title "$tag" --generate-notes
+            gh release create "$tag" ./*.exe ./*.zip --title "$tag" --generate-notes
           fi

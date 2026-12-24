@@ -3,6 +3,7 @@ import type { HighlightRule, TerminalTheme } from '../shared/types'
 import { TerminalView } from './TerminalView'
 import { nearestSideSnap } from '../lib/groupTree'
 import type { Side, TerminalGroup } from '../lib/groupTree'
+import { useReadOnlyStore } from '../store/readOnly'
 
 export const DND_SESSION = 'application/x-bastion-session'
 
@@ -48,6 +49,7 @@ export function GroupView(props: Props) {
   const [reorderIdx, setReorderIdx] = useState<number | null>(null)
   const [dropSide, setDropSide] = useState<Side | 'center' | null>(null)
   const [menu, setMenu] = useState<TabMenuState | null>(null)
+  const readOnlyIds = useReadOnlyStore((s) => s.ids)
   const activeSid = group.sessionIds[group.activeIndex] ?? null
 
   const handleGroupDragOver = (e: React.DragEvent): void => {
@@ -140,6 +142,7 @@ export function GroupView(props: Props) {
             </span>
             <span className="group-tab-title">
               <span className="tab-seq">#{seqs.get(sid)}</span> {titles.get(sid)}
+              {readOnlyIds[sid] && <span className="tab-readonly-badge" title="只读锁已开启：该会话的键盘输入被拦截">🔒只读</span>}
               {closedIds.has(sid) && <span className="tab-closed-badge">⛔已断开</span>}
             </span>
             {closedIds.has(sid) && (
@@ -173,6 +176,11 @@ export function GroupView(props: Props) {
       <div className="group-body">
         {activeSid ? (
           <>
+            {readOnlyIds[activeSid] && (
+              <div className="readonly-overlay" title="只读锁已开启：人工键盘输入被拦截；点击顶部工具栏「只读」可关闭">
+                🔒 只读 · 键盘输入已锁定（MFA / 上传 / AI 不受影响）
+              </div>
+            )}
             <TerminalView
               sessionId={activeSid}
               active={activeSid === activeSessionId}
