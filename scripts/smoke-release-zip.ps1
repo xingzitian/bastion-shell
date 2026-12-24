@@ -157,7 +157,32 @@ try {
   Write-Host "`n=== 洁净环境冒烟：通过 ==="
 } catch {
   $failed = $true
-  Write-Host "`n=== 冒烟失败：$($_.Exception.Message) ==="
+  $msg = "$($_.Exception.Message)"
+  Write-Host "`n=== 冒烟失败：$msg ==="
+  # CI 排障：把失败原因 + 关键现场（exe 日志 / 解压后的顶层条目）写成 GitHub annotation，
+  # 这样不用登录也能从 check-run 的 annotations 看到失败点（步骤日志要 auth）。
+  try {
+    $bits = @("smoke: $msg")
+    if ($_.ScriptStackTrace) { $bits += "at " + (($_.ScriptStackTrace -split "`r?`n")[0]) }
+    if ($proc) { try { $bits += "exe exited=$($proc.HasExited) code=$($proc.ExitCode)" } catch {} }
+    foreach ($f in @($errLog, $outLog)) {
+      if ($f -and (Test-Path -LiteralPath $f)) {
+        $t = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+        if ($t) { $bits += "[$([System.IO.Path]::GetFileName($f))] " + ($t.Trim() -replace "`r?`n", ' | ') }
+      }
+    }
+    $logPath = Join-Path $appdata 'bastionshell\bastionshell.log'
+    if ($appdata -and (Test-Path -LiteralPath $logPath)) {
+      $t = Get-Content -LiteralPath $logPath -Raw -ErrorAction SilentlyContinue
+      if ($t) { $bits += "[bastionshell.log tail] " + (($t.Trim() -split "`r?`n" | Select-Object -Last 8) -join ' | ') }
+    }
+    if ($WorkDir -and (Test-Path -LiteralPath $WorkDir)) {
+      $bits += "[WorkDir] " + ((Get-ChildItem -LiteralPath $WorkDir | ForEach-Object { $_.Name }) -join ', ')
+    }
+    $detail = (($bits -join ' ;; ') -replace '%', '%25' -replace "`r", '' -replace "`n", ' ')
+    if ($detail.Length -gt 8000) { $detail = $detail.Substring(0, 8000) + '…' }
+    Write-Host "::error title=smoke-release-zip::$detail"
+  } catch { }
 } finally {
   Restore-Env
   if ($proc -and -not $proc.HasExited) {

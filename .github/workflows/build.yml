@@ -252,7 +252,10 @@ jobs:
           pwsh -NoProfile -File scripts\smoke-release-zip.ps1 `
             -ZipPath "build\dist\$env:RELEASE_NAME.zip" `
             -WorkDir (Join-Path $env:RUNNER_TEMP 'bs-release-check')
-          if ($LASTEXITCODE -ne 0) { throw "发布包洁净环境冒烟失败（exit=$LASTEXITCODE）" }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error title=smoke-step::smoke-release-zip.ps1 退出码 $LASTEXITCODE（详细现场见上一条 smoke-release-zip annotation）"
+            throw "发布包洁净环境冒烟失败（exit=$LASTEXITCODE）"
+          }
 
       - name: 上传 exe 产物
         uses: actions/upload-artifact@v4
