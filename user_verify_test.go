@@ -60,9 +60,20 @@ func TestParseAuthOutput(t *testing.T) {
 	}
 }
 
-// 非 Windows：必须明确说不可用，不能假装成功（这台 CI 就是 Linux）
+// forceNonWindows：这两个用例验证的是「没有系统认证时走本地 PIN / 明确拒绝」的分支。
+// CI 在 windows-latest 上跑：不强制关掉 windowsPlatform 的话，它们会真的去调 WinRT
+// （runner 上可能报不同 Availability / 走 windows-hello 分支），断言就不成立了。
+func forceNonWindows(t *testing.T) {
+	t.Helper()
+	old := windowsPlatform
+	windowsPlatform = false
+	t.Cleanup(func() { windowsPlatform = old })
+}
+
+// 非 Windows：必须明确说不可用，不能假装成功（把平台强制成非 Windows 来测这条分支）
 func TestCheckUserVerificationNonWindows(t *testing.T) {
 	isolate(t)
+	forceNonWindows(t)
 	c := checkUserVerification()
 	if c.Available {
 		t.Fatalf("没 PIN 又非 Windows，不该可用：%+v", c)
@@ -141,6 +152,7 @@ func TestVaultPinTooShort(t *testing.T) {
 
 func TestCheckWithPinFallsBackToPin(t *testing.T) {
 	isolate(t)
+	forceNonWindows(t)
 	if err := vaultSetPin("1234"); err != nil {
 		t.Fatal(err)
 	}
