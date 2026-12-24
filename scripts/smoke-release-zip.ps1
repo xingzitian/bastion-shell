@@ -254,13 +254,19 @@ try {
     & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
   }
   Get-CimInstance Win32_Process | Where-Object {
-    $_.Name -eq 'node.exe' -and $_.CommandLine -like "*$WorkDir*"
+    # 只杀本冒烟起的 CLI（命令行里同时有 WorkDir 与 bastion-cli）；别误杀命令行里恰好带 -WorkDir 的其它 node（如调用方/CI runner）
+    $_.Name -eq 'node.exe' -and $_.CommandLine -like "*$WorkDir*" -and $_.CommandLine -like "*bastion-cli*"
   } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep -Seconds 2
   $left = @()
   $ports = @()
   if (-not $SkipHeadless) {
-    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*$WorkDir*" })
+    # ⚠️ 只数 node.exe / BastionShell.exe：脚本自己的命令行里也带 `-WorkDir <路径>`，
+    #    按 CommandLine 匹配 *$WorkDir* 会把**自身 pwsh 进程**算成残留 → CI（传了 -WorkDir）永远误判失败！
+    $left = @(Get-CimInstance Win32_Process | Where-Object {
+        ($_.Name -eq 'node.exe' -and $_.CommandLine -like "*$WorkDir*" -and $_.CommandLine -like "*bastion-cli*") -or
+        ($_.Name -eq 'BastionShell.exe' -and $_.CommandLine -like "*$WorkDir*")
+      })
     $ports = @(@(18090, $GoPort) | Where-Object { Test-PortListening $_ })
     Write-Host "清理后：残留进程 $($left.Count) 个，残留监听端口 $($ports.Count) 个"
   }
