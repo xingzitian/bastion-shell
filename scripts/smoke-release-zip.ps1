@@ -16,7 +16,7 @@
 
   用法（在 shell_tools/bastion-wails 下）：
     pwsh scripts/smoke-release-zip.ps1
-    pwsh scripts/smoke-release-zip.ps1 -ZipPath ..\dist\BastionShell-0.9.8-win-x64.zip -Keep
+    pwsh scripts/smoke-release-zip.ps1 -ZipPath ..\dist\BastionShell-0.9.9-win-x64.zip -Keep
 #>
 param(
   [string]$ZipPath = '',

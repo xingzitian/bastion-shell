@@ -286,7 +286,7 @@ if [[ -z "$README_SRC" ]]; then
   if [[ -f "$REPO_DIR/README.md" ]]; then
     README_SRC="$REPO_DIR/README.md"
     README_FALLBACK=1
-    echo "⚠️  没找到 README-给使用者.md，暂用 README.md 兜底（收尾发布前请由 Lead 提供 0.9.8 版 README-给使用者.md）" >&2
+    echo "⚠️  没找到 README-给使用者.md，暂用 README.md 兜底（收尾发布前请由 Lead 提供 0.9.9 版 README-给使用者.md）" >&2
   else
     die "找不到 README-给使用者.md / README.md，无法组装"
   fi
@@ -375,6 +375,6 @@ if [[ "$SKIP_ZIP" != 1 ]]; then
   echo "zip      : $(stat -c '%s' "$ZIP_PATH") 字节  sha256=$ZIP_SHA"
 fi
 if [[ "$README_FALLBACK" == 1 ]]; then
-  echo "⚠️  README-给使用者.md 当前是 README.md 兜底版本；正式发版前请提供 0.9.8 版 README-给使用者.md 后重跑（--skip-cli 很快）。"
+  echo "⚠️  README-给使用者.md 当前是 README.md 兜底版本；正式发版前请提供 0.9.9 版 README-给使用者.md 后重跑（--skip-cli 很快）。"
 fi
 echo "提示：只改了 Go/x 需要快速重打时用 --skip-cli（复用本轮已构建的 bastion-cli）。"

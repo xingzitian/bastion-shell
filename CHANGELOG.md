@@ -1,5 +1,58 @@
 # BastionShell 桌面版更新记录
 
+## 0.9.9（2026-12-24）—— 移除 rsync 目录同步
+
+> 与扩展 **0.4.24** 同步：把 rsync 目录同步**彻底砍掉**（桌面与扩展两边都不再提供）。
+> 替代路径已足够：SFTP（直连）、`rz`/`sz`（目录先打 tar/zip）、部署任务 `uploads`、AI 的 `bastion_write`。
+
+### 移除
+
+- 桌面侧「目录同步」入口：`frontend/src/components/SyncDialog.tsx` 删除；`App.tsx` 去掉 import、`showSync` 状态、
+  侧栏「⇅ 同步」按钮与弹窗渲染（`title="目录同步（rsync 块级增量）"`）。相邻侧栏按钮与其它弹窗不受影响。
+- 适配层/类型：`frontend/public/shim.js` 删除 `syncDirectory` 及导出表项；`frontend/src/shared/types.ts`
+  删除 `SyncResult` 与 `BastionApi.syncDirectory`。`statPath` 保留（仅用于拖拽分流判断）。
+- 拖拽文件夹不再调用 rsync：`TerminalView.tsx` 改为复用全局 toast **明确提示**（不静默失败）——
+  「文件夹不支持直接拖拽（rsync 已移除）：请先把目录打包成 tar/zip 再上传，或用「部署任务」上传目录里的文件」。
+  判定先用 `dataTransfer.items` 的目录标记（WebView2/Chromium 拖文件夹时可能只给目录项、或给 size=0 的 File），
+  未命中再用 `statPath` 兜底；**文件拖拽 → `rz` 上传路径保持不变**。
+- 调查工具：`tools/rsync-probe/` 整个目录删除（`RESULTS.md`、`probes/` 各探针、`run-*.sh`、`reference/engine.ts`）。
+- 文档/CI：README、README-给使用者、scripts/README、build.yml 中当前态的 rsync 描述/入口与调查工具引用清理；
+  CHANGELOG 0.9.8 及更早历史条目保持原样（其中 rsync 字样是历史记录）。
+
+### 替代路径（怎么传目录 / 大文件）
+
+- **单个文件**：拖文件 / 上传按钮（SFTP 优先，失败回退 `rz`）；AI 用 `bastion_write`。
+- **目录**：先本地打包（`tar -czf dir.tgz dir/` 或 zip）→ 当单文件上传 → 目标机解包。
+- **部署任务**：阶段 `uploads` 直接上传目录里的文件（多文件 / 多阶段 / 跨档案），与扩展共用同一批任务。
+
+### 为什么砍
+
+- rsync 在**堡垒机（菜单 → 目标机 shell，pty 通道）**下支持很费劲：要在 pty 上桥接 rsync 二进制协议、
+  处理版本/选项协商与收尾死锁；大文件传到 **~95% 会停住**的已知问题也一直没定位到应用层。
+- 最初「拿 rsync 当 SFTP 替代 + 差分传输」的设想已放弃：SFTP、`rz`/`sz`、部署任务足够覆盖实际用法。
+
+### 版本 / CI / 脚本
+
+- 版本升 **0.9.9**：`version.go`、`wails.json`、`frontend/package.json` 三处 + `frontend/package-lock.json`
+  顶层 `version` 与 `packages[""].version`（依赖未动）；`version_test.go` 动态校验通过。
+- `.github/workflows/build.yml`：默认扩展 ref `v0.4.23` → **`v0.4.24`**（顶部说明、`extension_ref` input 说明、
+  决定 ref 步骤、发布顺序注释同步）；README/资产名规则不变（`BastionShell-<ver>-win-x64`、
+  `BastionShell-v<tag>-...`）；README 兜底注释 `0.9.8` → `0.9.9`。
+- `scripts/README.md`、`scripts/build-desktop-dist-wsl.sh`、`scripts/smoke-release-zip.ps1` 示例/提示中的
+  `0.9.8` → `0.9.9`、默认扩展 ref `v0.4.23` → `v0.4.24`；构建脚本的版本校验/动态读取逻辑未变。
+
+### 验证（2026-12-24，WSL Debian / Node 22.23.4 / Go 1.27.3）
+
+- 前端：`npx tsc --noEmit` **0 错**；`npm test` **25/25 通过**；`npm run build` 成功
+  （`dist/index.html` 2.13 kB、CSS 45.49 kB、JS 664.57 kB；`dist/index.html` 仍含 `script-src 'self' 'unsafe-inline'`；
+  `dist/shim.js` 与 bundle 中 `syncDirectory` 命中 0）。
+- Go：`go vet ./...` **0 错**；`go test -count=1 ./...` **全绿**（含 `TestVersionMatchesWailsJSON`）。
+- grep 审计：`frontend/src`、`frontend/public`、`*.go`、`scripts/`、`.github/` 中已无 `SyncDialog` / `syncDirectory` /
+  `SyncResult` 的实现、导出、按钮或弹窗；`rsync` / `目录同步` 仅剩「已移除」说明（README / README-给使用者 /
+  本 0.9.9 条目 / 拖拽提示文案）与 0.9.8 及更早历史；0.9.9 当前态里不再有 `tools/rsync-probe/` 引用。
+- 未做（交接）：本任务不改扩展仓库、不 `git commit/push/tag`、不重打最终发布包；
+  桌面 0.9.9 的 exe / zip 由 Lead/构建同学用包内脚本重打，扩展 0.4.24 由扩展侧同学发布。
+
 ## 0.9.8（2026-12-24）—— 全量对齐 VS Code 扩展 0.4.22 / 0.4.23
 
 > 版本号直接从 0.9.3 跳到 0.9.8（0.9.4–0.9.7 未发布）：这一版把 0.9.3 之后所有改动

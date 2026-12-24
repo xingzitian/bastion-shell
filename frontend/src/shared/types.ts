@@ -63,14 +63,6 @@ export interface SessionRef {
   connectionId: string
 }
 
-/** 目录同步（rsync 传输桥）结果 */
-export interface SyncResult {
-  ok: boolean
-  /** 远端 rsync 退出码（0 = 成功） */
-  rc: number
-  message: string
-}
-
 /** SSH 本地端口转发规则（档案级：每个档案独立一份） */
 export interface PortForwardRule {
   id: string
@@ -631,15 +623,8 @@ export interface BastionApi {
   resizeSession(sessionId: string, cols: number, rows: number): void
   closeSession(sessionId: string): void
   sendFiles(sessionId: string, paths: string[], overwrite?: 'skip' | 'overwrite' | 'rename'): Promise<void>
-  /** 判断本地路径是否为目录（拖拽分流：文件夹→rsync 同步 / 文件→rz） */
+  /** 判断本地路径是否为目录（拖拽分流：文件夹→提示打包上传 / 文件→rz） */
   statPath(path: string): Promise<{ isDir: boolean; size: number }>
-  /** 目录同步（rsync 传输桥：本地 ↔ 目标机，块级增量） */
-  syncDirectory(req: {
-    sessionId: string
-    localPath: string
-    remotePath: string
-    direction: 'upload' | 'download'
-  }): Promise<SyncResult>
   cancelTransfer(sessionId: string): void
   getPathForFile(file: File): string
   listQuickCommands(): Promise<QuickCommand[]>

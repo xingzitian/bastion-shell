@@ -14,8 +14,8 @@ name: Build
 # 便携 CLI（bastion-cli/）来自扩展仓库：
 #   checkout `xingzitian/bastion-vscode` 到子目录 ext-src（ref 可配）→
 #   `npm ci && npm run compile && node tools/make-portable-cli.mjs <stage>/bastion-cli`
-#   扩展 ref 优先级：workflow_dispatch input `extension_ref` → 仓库 variable `EXTENSION_REF` → 默认 `v0.4.23`。
-#   ⚠️ 发布顺序：先把扩展 v0.4.23 tag 推到远端，再打桌面 v0.9.8 tag；否则本 workflow checkout 不到扩展 ref。
+#   扩展 ref 优先级：workflow_dispatch input `extension_ref` → 仓库 variable `EXTENSION_REF` → 默认 `v0.4.24`。
+#   ⚠️ 发布顺序：先把扩展 v0.4.24 tag 推到远端，再打桌面 v0.9.9 tag；否则本 workflow checkout 不到扩展 ref。
 #
 # 本地等价构建（WSL）：`bash scripts/build-desktop-dist-wsl.sh`（见 scripts/README.md）。
 on:
@@ -30,7 +30,7 @@ on:
         required: false
         default: ''
       extension_ref:
-        description: '扩展仓库 bastion-vscode 的 ref（tag/branch/commit）；留空用仓库 variable EXTENSION_REF，再缺省 v0.4.23'
+        description: '扩展仓库 bastion-vscode 的 ref（tag/branch/commit）；留空用仓库 variable EXTENSION_REF，再缺省 v0.4.24'
         required: false
         default: ''
 
@@ -78,7 +78,7 @@ jobs:
           "RELEASE_NAME=BastionShell-$ver-win-x64" >> $env:GITHUB_ENV
           Write-Host "发布名：BastionShell-$ver-win-x64"
 
-      # 扩展 ref 优先级：workflow_dispatch input `extension_ref` → 仓库 variable `EXTENSION_REF` → 默认 v0.4.23。
+      # 扩展 ref 优先级：workflow_dispatch input `extension_ref` → 仓库 variable `EXTENSION_REF` → 默认 v0.4.24。
       # 用 github.event.inputs（push 事件下为 null）而不是 inputs 上下文，保证 push/tag 触发也能求值。
       - name: 决定扩展 ref
         shell: pwsh
@@ -88,7 +88,7 @@ jobs:
         run: |
           $ref = "$env:INPUT_EXTENSION_REF".Trim()
           if (-not $ref) { $ref = "$env:VAR_EXTENSION_REF".Trim() }
-          if (-not $ref) { $ref = 'v0.4.23' }
+          if (-not $ref) { $ref = 'v0.4.24' }
           "EXTENSION_REF=$ref" >> $env:GITHUB_ENV
           Write-Host "扩展 ref：$ref"
 
@@ -133,7 +133,7 @@ jobs:
           Write-Host "✅ 产物正常：$([math]::Round($exe.Length/1MB,1)) MB"
 
       # 扩展仓库是公共仓库，checkout 到子目录（不污染桌面工作区；此时 go 构建/测试已完成）。
-      # ref 优先级：workflow_dispatch input → 仓库 variable EXTENSION_REF → 默认 v0.4.23。
+      # ref 优先级：workflow_dispatch input → 仓库 variable EXTENSION_REF → 默认 v0.4.24。
       - name: 拉取扩展仓库（构建便携 CLI 用）
         uses: actions/checkout@v4
         with:
@@ -179,7 +179,7 @@ jobs:
           # exe（wails build 产物，保持原名 BastionShell.exe）
           Copy-Item 'build\bin\BastionShell.exe' (Join-Path $stage 'BastionShell.exe') -Force
 
-          # README-给使用者.md：优先桌面根；没有则用 README.md 兜底并告警（发版前应补正式 0.9.8 版）
+          # README-给使用者.md：优先桌面根；没有则用 README.md 兜底并告警（发版前应补正式 0.9.9 版）
           if (Test-Path 'README-给使用者.md') {
             Copy-Item 'README-给使用者.md' (Join-Path $stage 'README-给使用者.md') -Force
             Write-Host "README ← README-给使用者.md"

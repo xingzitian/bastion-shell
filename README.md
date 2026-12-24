@@ -22,12 +22,13 @@ BastionShell 的 Wails 壳：Go 后端 + 内嵌 React 前端，打包成 Windows
 **0.9.8 起是「Go 壳 + 同一份内核」**：窗口里的终端 / 会话 / 执行 / 上传 / 转发 / MCP / 部署执行与报告 /
 传输历史 / 监控采样都由 **`bastion-vscode` 的 CLI 宿主**（`src/cli` + `src/core` + `src/engine`）提供，
 本仓库只负责窗口、WebView2、DPAPI、系统文件对话框、共享配置读写、拉起并守护 core。
-**桌面 0.9.8 已全量对齐扩展 0.4.22 / 0.4.23**（rsync 目录同步两边都未完成，不含在内）。
+**桌面 0.9.9 已全量对齐扩展 0.4.24**；**rsync 目录同步已彻底移除**（0.4.24 / 0.9.9 两边都不再提供）：
+目录/大文件请走 SFTP / `rz` / 部署任务，目录先打包成 tar/zip。
 
 > 完整能力对照与边界：[`bastion-vscode/docs/two-flavors.md`](https://github.com/xingzitian/bastion-vscode/blob/main/docs/two-flavors.md)
 > （那份文档正文的"两套独立实现"是 2026-09 的历史记录；顶部有 2026-12-24 的现状说明）。
 
-## 0.9.8 能力一览（对齐扩展 0.4.23，同一份 core）
+## 0.9.9 能力一览（对齐扩展 0.4.24，同一份 core）
 
 | 能力 | 现状 |
 |---|---|
@@ -40,7 +41,7 @@ BastionShell 的 Wails 壳：Go 后端 + 内嵌 React 前端，打包成 Windows
 | 凭据管理 + 先验本人 | ✅ 共享 `credentials.json` / `vault-lock.json`；DPAPI + Windows Hello/系统密码/本地 PIN |
 | 只读锁 / 性能监控条 | ✅ 桌面形态（会话工具栏「只读」；直连 Linux 监控条） |
 | 档案代理 / SSH agent | ✅ 档案编辑里填 `proxy`；key 认证私钥路径留空或 `.pub` → 系统 agent |
-| rsync 目录同步 | 🚧 未完成（桌面 `SyncDialog` 仍是占位；扩展侧也是实验性未完成） |
+| rsync 目录同步 | ❌ 已移除（0.4.24 / 0.9.9）：目录请打包成 tar/zip 走 `rz`/SFTP，或用部署任务（见文末） |
 | VS Code 外壳专属 | 不照搬：多窗口 MCP 主导、选中内容发给 AI、VSCode 命令/设置/侧边栏形态 |
 
 **共享文件**（`~/.bastionshell/`，和 VS Code 扩展同一份；`BASTIONSHELL_SHARED_DIR` 可覆盖目录）：
@@ -101,7 +102,7 @@ BastionShell.exe（Go）：
 部署相关组件：`DeployPage.tsx`（任务列表/运行/进度/旧任务迁移）、`DeployTaskEditor.tsx`（JSON 编辑/校验/插入 uploads）、
 `DeployReportDialog.tsx`（iframe 渲染 `/api/deploy/report/latest` 的 desktop HTML + 监听 `rerunHost` postMessage）；
 `lib/deployRun.ts`、`lib/deployMigration.ts`、`lib/reportHtml.ts`。
-其它 0.9.8 组件：`MonitorBar.tsx`、`SshConfigImportDialog.tsx`、`TransferHistoryDialog.tsx`、`ConfirmDialog.tsx`、`store/readOnly.ts`。
+其它组件（0.9.8 引入、0.9.9 沿用）：`MonitorBar.tsx`、`SshConfigImportDialog.tsx`、`TransferHistoryDialog.tsx`、`ConfirmDialog.tsx`、`store/readOnly.ts`。
 旧的 `DeployDialog.tsx`（localStorage + sleep/writeSession 的部署）已移除。
 
 单独改界面调试：
@@ -128,8 +129,8 @@ bash scripts/build-desktop-dist-wsl.sh
 # 只出 exe（不打包 CLI/zip）：bash build-win.sh
 ```
 
-产物：`../dist/BastionShell-0.9.8-win-x64/`（`BastionShell.exe`、`bastion-cli/`、`README-给使用者.md`、`CHANGELOG.md`）
-与 `../dist/BastionShell-0.9.8-win-x64.zip`（顶层目录 `BastionShell-0.9.8-win-x64/`）。
+产物：`../dist/BastionShell-0.9.9-win-x64/`（`BastionShell.exe`、`bastion-cli/`、`README-给使用者.md`、`CHANGELOG.md`）
+与 `../dist/BastionShell-0.9.9-win-x64.zip`（顶层目录 `BastionShell-0.9.9-win-x64/`）。
 脚本会校验三处版本一致（`version.go`/`wails.json`/`frontend/package.json`）、构建扩展 CLI（`npm run compile` +
 `tools/make-portable-cli.mjs`）、构建前端 + `wails build -s -platform windows/amd64`、组装、自检（exe ≥5MB、zip 必备条目、体积上限）。
 选项与细节见 [`scripts/README.md`](scripts/README.md)。
@@ -141,10 +142,10 @@ pwsh scripts/smoke-release-zip.ps1
 ```
 
 **CI**（`.github/workflows/build.yml`）：Windows runner 构建前端 + Go + exe，并 checkout
-`xingzitian/bastion-vscode`（ref 优先级：`workflow_dispatch` 的 `extension_ref` → repo variable `EXTENSION_REF` → 默认 `v0.4.23`）
+`xingzitian/bastion-vscode`（ref 优先级：`workflow_dispatch` 的 `extension_ref` → repo variable `EXTENSION_REF` → 默认 `v0.4.24`）
 构建 `bastion-cli` → 组装 zip → 冒烟 → artifact；`v*` tag 时 Release 同时上传
 `BastionShell-v<tag>-windows-amd64.exe` 与 `BastionShell-v<tag>-win-x64.zip`。
-**发布顺序：先推扩展 `v0.4.23` tag，再打桌面 `v0.9.8` tag**（否则 CI 拉不到扩展 ref）。
+**发布顺序：先推扩展 `v0.4.24` tag，再打桌面 `v0.9.9` tag**（否则 CI 拉不到扩展 ref）。
 
 构建要点：
 - mingw 用 **posix** 变体（`x86_64-w64-mingw32-gcc-posix`），win32 变体不支持 cgo 的 `-mthreads`；
@@ -153,7 +154,7 @@ pwsh scripts/smoke-release-zip.ps1
 
 ## 运行
 
-双击 `BastionShell-0.9.8-win-x64\BastionShell.exe`。程序启动后：
+双击 `BastionShell-0.9.9-win-x64\BastionShell.exe`。程序启动后：
 隐藏拉起 core（`node <包内>/bastion-cli/out/cli/main.js ui --port 18090 --shell-base http://127.0.0.1:18091 …`），
 Go 壳占 18091，窗口加载 React 界面；需系统 **Node ≥ 22**。
 放到**工作区目录之外**再启动（某些受控目录会因 WebView2 权限报 `800700aa`）。
@@ -176,7 +177,6 @@ frontend/                React 源码 + shim.js + dist（构建产物）
 scripts/                 build-desktop-dist-wsl.sh / smoke-release-zip.ps1 / README.md
 build-win.sh             只出 exe 的旧脚本（PATH/CC 已补，仍可用）
 build/                   图标 + Windows 资源 + 产物（build/bin）
-tools/rsync-probe/       rsync 调查工具（未完成功能，见文末）
 ```
 
 ## 测试
@@ -190,16 +190,23 @@ go vet ./... && go test ./...
 - 桌面契约/真机 e2e 脚本在**扩展仓库** `tools/`：`shell-ui-contract-e2e.mjs`、`desktop-core-ui-e2e.mjs`、
   `desktop-smoke-e2e.mjs`、`desktop-verify-user-e2e.mjs`、`desktop-session-e2e.mjs`、`desktop-zmodem-e2e.mjs`；
   跑前先按脚本顶部说明准备（临时共享目录/测试台；默认针对 `build/bin/BastionShell.exe` 或发布副本）。
-- 本地测试台（真 SSH）：WSL 里已有 sshd `127.0.0.1:2222`（用户 `bastiontest`，只允许密钥
-  `%LOCALAPPDATA%\Temp\bastion-e2e\id_ed25519_2222`；WSL 里装了 lrzsz）。扩展侧
+- 本地测试台（真 SSH）：扩展仓库 `tools/ssh-testbed/`（WSL 里起 sshd `127.0.0.1:2222`，用户 `bastiontest`，
+  只允许密钥 `%LOCALAPPDATA%\Temp\bastion-e2e\id_ed25519_2222`；WSL 里装了 lrzsz）。扩展侧
   `C:/Temp/deploy-engine-e2e.cjs` / `misc-control-e2e.cjs` 用它验证部署引擎（SFTP/rz/多阶段/失败拦后续/停止/报告）、
   `~/.ssh/config` 候选、传输历史、监控、WS key/agent 连接。
 - **真实堡垒机**没有自动化测试环境：`bastionNav`（headless 菜单自动走）用假 `ShellChannel` 的抓屏样本单测覆盖；
   真实测试台只有直连 sshd。某家堡垒机菜单认不出来时，按扩展 README 在 `menuHints.jsonc` 加提示语（两边共用）。
 
-## 🚧 未完成：rsync 增量同步（`tools/rsync-probe/`）
+## 目录 / 大文件怎么传 & 为什么砍掉 rsync
 
-`SyncDialog` 还在，但 **0.9.8 没有接**：`window.bastion.syncDirectory` 仍是占位（会明确提示未支持）。
-它的调查工具和实测记录在 [`tools/rsync-probe/`](tools/rsync-probe/)（`RESULTS.md` 四轮实测原始输出与两条被推翻的旧结论）。
-真正跑通的实现只在 VS Code 扩展那侧（[`bastion-vscode`](https://github.com/xingzitian/bastion-vscode)，同样标记为**实验性、默认关闭**）：
-本地测试台全绿，但在某类堡垒机上大文件传到 ~95% 会停住，原因暂未定位到应用层。**欢迎高手接手**。
+**rsync 目录同步已彻底移除**（扩展 0.4.24 / 桌面 0.9.9）：桌面侧入口、类型/shim 与调查工具全部删除；
+拖拽文件夹不再尝试同步，而是明确提示改用下面的替代路径。
+
+- **单个文件**：拖文件 / 上传按钮（SFTP 优先，失败回退 `rz`）；AI 用 `bastion_write`（内容走传输通道写单文件）。
+- **目录**：先在本地打包（`tar -czf dir.tgz dir/` 或 zip），再当单文件上传，到目标机解包。
+- **部署任务**：阶段里的 `uploads` 直接上传目录里的文件（多文件 / 多阶段 / 跨档案），与 VS Code 扩展共用同一批任务。
+
+为什么砍：rsync 在堡垒机（菜单 → 目标机 shell，pty 通道）下的支持很费劲——本地测试台虽能端到端跑通，
+但要在 pty 上桥接 rsync 二进制协议、处理版本/选项协商与收尾死锁；而且**大文件传到 ~95% 会停住**的已知问题
+一直没定位到应用层。最初「拿 rsync 当 SFTP 替代 + 差分传输」的设想也随之放弃：SFTP、`rz`/`sz` 与部署任务已够用。
+历史调查记录保留在 git 历史与 0.9.8 及更早的 CHANGELOG 中。

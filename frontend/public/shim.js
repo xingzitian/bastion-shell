@@ -586,7 +586,6 @@
     if (f) return Promise.resolve({ isDir: false, size: f.size });
     return Promise.resolve({ isDir: false, size: 0 });
   }
-  function syncDirectory(req) { return Promise.resolve({ ok: false, rc: -1, message: '浏览器模式暂不支持目录同步' }); }
   function cancelTransfer(sessionId) {
     var p = pendingUpload[sessionId];
     if (p) {
@@ -645,7 +644,6 @@
     closeSession: closeSession,
     sendFiles: sendFiles,
     statPath: statPath,
-    syncDirectory: syncDirectory,
     cancelTransfer: cancelTransfer,
     getPathForFile: getPathForFile,
     listQuickCommands: listQuickCommands,

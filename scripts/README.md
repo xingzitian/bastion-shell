@@ -10,7 +10,7 @@ bash scripts/build-desktop-dist-wsl.sh
 产物（默认写到 `shell_tools/dist/`）：
 
 ```
-dist/BastionShell-<版本>-win-x64/          顶层目录就是发布名（版本从 version.go 读，当前 0.9.8）
+dist/BastionShell-<版本>-win-x64/          顶层目录就是发布名（版本从 version.go 读，当前 0.9.9）
   ├── BastionShell.exe                      wails build 产物（保持原名）
   ├── bastion-cli/                          便携 CLI（扩展 npm pack + 生产依赖；约 10MB，不含 Node 运行时）
   ├── README-给使用者.md
@@ -42,7 +42,7 @@ bash scripts/build-desktop-dist-wsl.sh --skip-cli
 # 指定已有 bastion-cli 目录（不重新编译扩展）
 bash scripts/build-desktop-dist-wsl.sh --cli-dir /path/to/bastion-cli
 
-# 指定 0.9.8 版 README-给使用者.md
+# 指定 0.9.9 版 README-给使用者.md
 bash scripts/build-desktop-dist-wsl.sh --skip-cli --readme /path/to/README-给使用者.md
 
 # 强制重跑两边 npm ci；构建前先跑 go test ./...
@@ -86,9 +86,9 @@ bash build-win.sh -s       # 已有 frontend/dist，跳过前端构建
 Windows runner 上：前端 build → `go vet`/`go test` → `wails build -s` → 拉取扩展仓库构建 `bastion-cli` → 组装 zip → 洁净环境冒烟（`scripts/smoke-release-zip.ps1`）→ 上传 artifact。
 
 - 扩展仓库：`xingzitian/bastion-vscode`，checkout 到子目录 `ext-src`（不污染桌面工作区）。
-- 扩展 ref 优先级：`workflow_dispatch` input `extension_ref` → 仓库 variable `EXTENSION_REF` → 默认 `v0.4.23`。
+- 扩展 ref 优先级：`workflow_dispatch` input `extension_ref` → 仓库 variable `EXTENSION_REF` → 默认 `v0.4.24`。
 - 产物：
   - artifact `BastionShell-windows-amd64`：`BastionShell.exe`
   - artifact `BastionShell-win-x64`：`BastionShell-<ver>-win-x64.zip`（顶层目录 `BastionShell-<ver>-win-x64/`）
   - Release 资产：`BastionShell-v<tag>-windows-amd64.exe`（旧命名习惯）+ `BastionShell-v<tag>-win-x64.zip`（构建产物 zip 在发布 job 里改名）
-- **发布顺序**：先把扩展 `v0.4.23` tag 推到远端，再推桌面 `v*` tag（否则 CI 拉不到扩展 ref）。
+- **发布顺序**：先把扩展 `v0.4.24` tag 推到远端，再推桌面 `v*` tag（否则 CI 拉不到扩展 ref）。

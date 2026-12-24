@@ -11,7 +11,6 @@ import { ThemeDialog } from './components/ThemeDialog'
 import { BatchConnectDialog } from './components/BatchConnectDialog'
 import { SplitPane } from './components/SplitPane'
 import { BroadcastBar } from './components/BroadcastBar'
-import { SyncDialog } from './components/SyncDialog'
 import { PortsPanel } from './components/PortsPanel'
 import { AiAccessDialog } from './components/AiAccessDialog'
 import { CredentialDialog } from './components/CredentialDialog'
@@ -84,7 +83,6 @@ export default function App() {
   const [showQcManager, setShowQcManager] = useState(false)
   const [showHlManager, setShowHlManager] = useState(false)
   const [showTheme, setShowTheme] = useState(false)
-  const [showSync, setShowSync] = useState(false)
   const [showPorts, setShowPorts] = useState<{ connectionId: string; profileId: string } | null>(null)
   const [showAiAccess, setShowAiAccess] = useState(false)
   const [showCredentials, setShowCredentials] = useState(false)
@@ -646,9 +644,6 @@ export default function App() {
           <button className="sidebar-tool-btn" title="终端主题" onClick={() => setShowTheme(true)}>
             🎨 主题
           </button>
-          <button className="sidebar-tool-btn" title="目录同步（rsync 块级增量）" onClick={() => setShowSync(true)}>
-            ⇅ 同步
-          </button>
           <button
             className="sidebar-tool-btn"
             title="会话组：多条会话共用一个 MCP 端点（beta）"
@@ -1028,14 +1023,6 @@ export default function App() {
           onReset={() => void resetTheme()}
           onDark={() => void darkTheme()}
           onClose={() => setShowTheme(false)}
-        />
-      )}
-
-      {showSync && activeTab && (
-        <SyncDialog
-          sessionId={activeTab.sessionId}
-          onClose={() => setShowSync(false)}
-          onDone={(ok, message) => toast(ok ? 'success' : 'error', message)}
         />
       )}
 
