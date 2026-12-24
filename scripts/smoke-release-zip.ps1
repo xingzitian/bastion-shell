@@ -59,20 +59,56 @@ function Restore-Env {
   }
 }
 
+# 端口探测：不用 Get-NetTCPConnection（PS7 下依赖 NetTCPIP CIM 模块，云 runner/精简系统上可能不可用）；
+# 直接 TCP 连一下 127.0.0.1，通 = 有人在听。清理检查也用它，行为一致且零依赖。
+function Test-PortListening([int]$Port) {
+  $c = $null
+  try {
+    $c = [System.Net.Sockets.TcpClient]::new()
+    $ar = $c.BeginConnect('127.0.0.1', $Port, $null, $null)
+    if ($ar.AsyncWaitHandle.WaitOne(400) -and $c.Connected) { return $true }
+    return $false
+  } catch {
+    return $false
+  } finally {
+    if ($c) { try { $c.Close() } catch { } }
+  }
+}
+
+# 解压 zip：不用 Expand-Archive（它只是 ZipFile 包装，但遇到异常时信息少、行为随 PS 版本漂移）；
+# 直接 ZipFile.OpenRead + 逐条目 ExtractToFile —— 显式按 `/` 转 `\` 建目录，UTF-8 文件名（README-给使用者.md）稳。
+function Expand-ZipTo([string]$Zip, [string]$Dest) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+  $arc = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+  try {
+    foreach ($e in $arc.Entries) {
+      $rel = ($e.FullName -replace '/', '\').TrimStart('\')
+      if (-not $rel -or $rel.EndsWith('\')) { continue }
+      $target = Join-Path $Dest $rel
+      $parent = Split-Path -Parent $target
+      if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)
+    }
+  } finally {
+    $arc.Dispose()
+  }
+}
+
 try {
   Write-Host "== 冒烟目标：$ZipPath（$([math]::Round((Get-Item $ZipPath).Length / 1MB, 2)) MB）"
 
   if (-not $SkipHeadless) {
     foreach ($p in 18090, $GoPort) {
-      $c = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
-      if ($c) { throw "端口 $p 被占用（pid=$($c.OwningProcess -join ',')）；请先停掉占用进程，或用 -SkipHeadless 只做结构校验" }
+      if (Test-PortListening $p) {
+        throw "端口 $p 被占用（已有进程在监听 127.0.0.1:$p）；请先停掉占用进程，或用 -SkipHeadless 只做结构校验"
+      }
     }
   }
 
   # ---- 1) 解压 + 结构校验 ----
-  if (Test-Path $WorkDir) { Remove-Item $WorkDir -Recurse -Force }
-  New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
-  Expand-Archive -Path $ZipPath -DestinationPath $WorkDir -Force
+  Expand-ZipTo -Zip $ZipPath -Dest $WorkDir
 
   $tops = @(Get-ChildItem $WorkDir | ForEach-Object { $_.Name })
   if ($tops.Count -ne 1 -or $tops[0] -ne $releaseName) {
@@ -161,26 +197,36 @@ try {
   Write-Host "`n=== 冒烟失败：$msg ==="
   # CI 排障：把失败原因 + 关键现场（exe 日志 / 解压后的顶层条目）写成 GitHub annotation，
   # 这样不用登录也能从 check-run 的 annotations 看到失败点（步骤日志要 auth）。
+  # ⚠️ 每一步都单独 try：失败可能发生在 $appdata/$errLog 赋值之前（如解压/结构检查），
+  #    不能让拼现场时再抛异常把 annotation 吞掉。
   try {
     $bits = @("smoke: $msg")
-    if ($_.ScriptStackTrace) { $bits += "at " + (($_.ScriptStackTrace -split "`r?`n")[0]) }
-    if ($proc) { try { $bits += "exe exited=$($proc.HasExited) code=$($proc.ExitCode)" } catch {} }
+    try { if ($_.ScriptStackTrace) { $bits += "at " + (($_.ScriptStackTrace -split "`r?`n")[0]) } } catch { }
+    try { if ($proc) { $bits += "exe exited=$($proc.HasExited) code=$($proc.ExitCode)" } } catch { }
     foreach ($f in @($errLog, $outLog)) {
-      if ($f -and (Test-Path -LiteralPath $f)) {
-        $t = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
-        if ($t) { $bits += "[$([System.IO.Path]::GetFileName($f))] " + ($t.Trim() -replace "`r?`n", ' | ') }
+      try {
+        if ($f -and (Test-Path -LiteralPath $f)) {
+          $t = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+          if ($t) { $bits += "[$([System.IO.Path]::GetFileName($f))] " + ($t.Trim() -replace "`r?`n", ' | ') }
+        }
+      } catch { }
+    }
+    try {
+      if ($appdata) {
+        $lp = Join-Path $appdata 'bastionshell\bastionshell.log'
+        if (Test-Path -LiteralPath $lp) {
+          $t = Get-Content -LiteralPath $lp -Raw -ErrorAction SilentlyContinue
+          if ($t) { $bits += "[bastionshell.log tail] " + (($t.Trim() -split "`r?`n" | Select-Object -Last 8) -join ' | ') }
+        }
       }
-    }
-    $logPath = Join-Path $appdata 'bastionshell\bastionshell.log'
-    if ($appdata -and (Test-Path -LiteralPath $logPath)) {
-      $t = Get-Content -LiteralPath $logPath -Raw -ErrorAction SilentlyContinue
-      if ($t) { $bits += "[bastionshell.log tail] " + (($t.Trim() -split "`r?`n" | Select-Object -Last 8) -join ' | ') }
-    }
-    if ($WorkDir -and (Test-Path -LiteralPath $WorkDir)) {
-      $bits += "[WorkDir] " + ((Get-ChildItem -LiteralPath $WorkDir | ForEach-Object { $_.Name }) -join ', ')
-    }
+    } catch { }
+    try {
+      if ($WorkDir -and (Test-Path -LiteralPath $WorkDir)) {
+        $bits += "[WorkDir] " + ((Get-ChildItem -LiteralPath $WorkDir | ForEach-Object { $_.Name }) -join ', ')
+      }
+    } catch { }
     $detail = (($bits -join ' ;; ') -replace '%', '%25' -replace "`r", '' -replace "`n", ' ')
-    if ($detail.Length -gt 8000) { $detail = $detail.Substring(0, 8000) + '…' }
+    if ($detail.Length -gt 4000) { $detail = $detail.Substring(0, 4000) + '…' }
     Write-Host "::error title=smoke-release-zip::$detail"
   } catch { }
 } finally {
@@ -196,7 +242,7 @@ try {
   $ports = @()
   if (-not $SkipHeadless) {
     $left = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*$WorkDir*" })
-    $ports = @(Get-NetTCPConnection -LocalPort 18090, $GoPort -State Listen -ErrorAction SilentlyContinue)
+    $ports = @(@(18090, $GoPort) | Where-Object { Test-PortListening $_ })
     Write-Host "清理后：残留进程 $($left.Count) 个，残留监听端口 $($ports.Count) 个"
   }
   if ($left.Count -gt 0 -or $ports.Count -gt 0) {
