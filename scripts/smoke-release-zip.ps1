@@ -29,6 +29,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# 脚本早期（try 之前：路径解析/zip 不存在/函数定义等）出错时也留下现场文件，CI 步骤据此打 annotation。
+trap {
+  $m = "$($_.Exception.Message)"
+  Write-Host "`n=== 冒烟失败（脚本早期）：$m ==="
+  try {
+    if ($WorkDir) {
+      New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+      Set-Content -LiteralPath (Join-Path $WorkDir 'smoke-error.txt') -Value "smoke: $m" -Encoding utf8
+    }
+  } catch { }
+  exit 1
+}
+
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $ZipPath) {
   $m = Select-String -Path (Join-Path $repo 'version.go') -Pattern '^const version = "([^"]+)"'
@@ -227,6 +240,12 @@ try {
     } catch { }
     $detail = (($bits -join ' ;; ') -replace '%', '%25' -replace "`r", '' -replace "`n", ' ')
     if ($detail.Length -gt 4000) { $detail = $detail.Substring(0, 4000) + '…' }
+    try {
+      if ($WorkDir) {
+        New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+        Set-Content -LiteralPath (Join-Path $WorkDir 'smoke-error.txt') -Value $detail -Encoding utf8
+      }
+    } catch { }
     Write-Host "::error title=smoke-release-zip::$detail"
   } catch { }
 } finally {
@@ -248,7 +267,7 @@ try {
   if ($left.Count -gt 0 -or $ports.Count -gt 0) {
     $failed = $true
     Write-Host "⚠️ 有残留，保留工作目录供排查：$WorkDir"
-  } elseif (-not $Keep -and (Test-Path $WorkDir)) {
+  } elseif (-not $Keep -and -not $failed -and (Test-Path $WorkDir)) {
     Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
   } elseif (Test-Path $WorkDir) {
     Write-Host "工作目录保留在：$WorkDir"

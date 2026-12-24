@@ -249,11 +249,19 @@ jobs:
       - name: 洁净环境冒烟（解压 zip + headless 起 exe）
         shell: pwsh
         run: |
+          $wd = Join-Path $env:RUNNER_TEMP 'bs-release-check'
           pwsh -NoProfile -File scripts\smoke-release-zip.ps1 `
             -ZipPath "build\dist\$env:RELEASE_NAME.zip" `
-            -WorkDir (Join-Path $env:RUNNER_TEMP 'bs-release-check')
+            -WorkDir $wd
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error title=smoke-step::smoke-release-zip.ps1 退出码 $LASTEXITCODE（详细现场见上一条 smoke-release-zip annotation）"
+            # 子进程里 Write-Host 的 ::error 不一定被 runner 当 annotation 收走 → 由本步骤（同一 shell）再打一条
+            $detail = '（没拿到 smoke-error.txt）'
+            $ef = Join-Path $wd 'smoke-error.txt'
+            if (Test-Path -LiteralPath $ef) {
+              $detail = ((Get-Content -LiteralPath $ef -Raw) -replace '%', '%25' -replace "`r", '' -replace "`n", ' ')
+              if ($detail.Length -gt 6000) { $detail = $detail.Substring(0, 6000) + '…' }
+            }
+            Write-Host "::error title=smoke-release-zip::$detail"
             throw "发布包洁净环境冒烟失败（exit=$LASTEXITCODE）"
           }
 
